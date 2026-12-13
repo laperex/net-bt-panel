@@ -14,6 +14,8 @@ class AudioCardProfile:
     name: str
     label: str
     description: str
+    dropdown_label: str
+    priority: int
     available: bool
     active: bool
 
@@ -118,33 +120,41 @@ def get_bt_audio_state(mac: str) -> BluetoothAudioState | None:
     for pname, pinfo in raw_profiles.items():
         if not isinstance(pinfo, dict):
             continue
-        avail = bool(pinfo.get("available", True))
+        raw_avail = pinfo.get("available", True)
+        if isinstance(raw_avail, bool):
+            avail = raw_avail
+        else:
+            avail = str(raw_avail).strip().lower() in ("true", "yes", "1")
         if not avail and pname != active_profile:
             continue
         desc = str(pinfo.get("description", pname))
+        try:
+            prio = int(pinfo.get("priority", 0))
+        except (TypeError, ValueError):
+            prio = 0
+        short = _friendly_profile_label(pname, desc)
+        if pname == "off":
+            dd_label = "Off (Disable Audio)"
+        elif "a2dp" in pname.lower():
+            dd_label = f"{short} (A2DP Sink)"
+        elif "headset" in pname.lower() or "hfp" in pname.lower() or "hsp" in pname.lower():
+            dd_label = f"{short} (HSP/HFP)"
+        else:
+            dd_label = short
         profiles.append(
             AudioCardProfile(
                 name=pname,
-                label=_friendly_profile_label(pname, desc),
+                label=short,
                 description=desc,
+                dropdown_label=dd_label,
+                priority=prio,
                 available=avail,
                 active=(pname == active_profile),
             )
         )
 
-    # Sort A2DP HQ codecs first, then headset profiles, then off last.
-    def _sort_key(p: AudioCardProfile) -> tuple[int, str]:
-        if p.name == "off":
-            return (9, p.label)
-        if "sbc_xq" in p.name:
-            return (0, p.label)
-        if p.name.startswith("a2dp"):
-            return (1, p.label)
-        if "headset" in p.name:
-            return (2, p.label)
-        return (3, p.label)
-
-    profiles.sort(key=_sort_key)
+    # Sort highest PipeWire priority first (AAC / SBC-XQ / SBC / HFP), with Off last.
+    profiles.sort(key=lambda p: (1 if p.name == "off" else 0, -p.priority, p.label))
 
     rc_def, def_out, _ = _pactl_env_cmd(["get-default-sink"])
     default_sink = def_out.strip() if rc_def == 0 else ""

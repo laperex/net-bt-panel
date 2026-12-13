@@ -289,6 +289,51 @@ entry {{
     padding: 4px 8px;
 }}
 
+dropdown > button {{
+    background-image: none;
+    background-color: {entry_bg};
+    color: @fg;
+    border: 1px solid alpha(@primary, 0.55);
+    padding: 3px 10px;
+    min-height: 24px;
+    box-shadow: none;
+}}
+
+dropdown > button:hover {{
+    border-color: @primary;
+    background-color: @bg-hover;
+}}
+
+popover > contents {{
+    background-color: {card_bg};
+    color: @fg;
+    border: 1px solid @primary;
+    padding: 4px;
+}}
+
+popover listview {{
+    background-color: transparent;
+}}
+
+popover listview > row {{
+    padding: 5px 8px;
+    color: @fg;
+}}
+
+popover listview > row:hover,
+popover listview > row:selected {{
+    background-color: @primary;
+    color: @on_primary;
+}}
+
+paned > separator {{
+    background-color: transparent;
+    background-image: none;
+    min-width: 4px;
+    margin: 0px;
+    padding: 0px;
+}}
+
 switch {{
     background-color: alpha(@primary, 0.20);
     border: 1px solid alpha(@primary, 0.65);
