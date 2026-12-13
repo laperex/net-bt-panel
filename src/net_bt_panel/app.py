@@ -15,7 +15,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
-from . import bluetooth, lan, network
+from . import audio, bluetooth, lan, network, notify
 from .theme import ThemeWatcher
 
 APP_ID = "org.laperex.netbtpanel"
@@ -103,6 +103,7 @@ class NetBtWindow(Gtk.ApplicationWindow):
         # Bluetooth state
         self._bt_adapter = bluetooth.BluetoothAdapterState()
         self._bt_devices: list[bluetooth.BluetoothDevice] = []
+        self._bt_audio_cache: dict[str, audio.BluetoothAudioState | None] = {}
         self._bt_seen_rssi: dict[str, int | None] = {}
         self._expanded_bt_mac: str | None = None
         self._bt_switch_sig = 0
@@ -145,12 +146,6 @@ class NetBtWindow(Gtk.ApplicationWindow):
         self.adv_btn.add_css_class("action-btn")
         self.adv_btn.connect("clicked", self._on_open_nm_editor)
         header.append(self.adv_btn)
-
-        close_btn = Gtk.Button(label="✕")
-        close_btn.set_tooltip_text("Close (Esc)")
-        close_btn.add_css_class("danger-btn")
-        close_btn.connect("clicked", lambda _b: self.get_application().quit())
-        header.append(close_btn)
 
         # Content Stack
         self.stack = Gtk.Stack()
@@ -235,20 +230,16 @@ class NetBtWindow(Gtk.ApplicationWindow):
         scroll.set_child(self.wifi_list_box)
 
         if self.layout == "horizontal":
-            paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
-            paned.set_margin_top(10)
-            paned.set_margin_bottom(8)
-            paned.set_margin_start(10)
-            paned.set_margin_end(10)
-            paned.set_wide_handle(False)
-            paned.set_resize_start_child(False)
-            paned.set_shrink_start_child(True)
-            paned.set_resize_end_child(True)
-            paned.set_shrink_end_child(False)
-            paned.set_position(370)
+            page = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            page.set_homogeneous(True)
+            page.set_margin_top(10)
+            page.set_margin_bottom(8)
+            page.set_margin_start(10)
+            page.set_margin_end(10)
 
             left_scroll = Gtk.ScrolledWindow()
             left_scroll.set_propagate_natural_width(False)
+            left_scroll.set_hexpand(True)
             left_scroll.set_vexpand(True)
             left_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
 
@@ -256,7 +247,7 @@ class NetBtWindow(Gtk.ApplicationWindow):
             left_col.append(net_card)
             left_col.append(self.lan_card_wrap)
             left_scroll.set_child(left_col)
-            paned.set_start_child(left_scroll)
+            page.append(left_scroll)
 
             right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             right_col.set_hexpand(True)
@@ -264,8 +255,8 @@ class NetBtWindow(Gtk.ApplicationWindow):
             right_col.append(wifi_ctrl)
             right_col.append(self.hs_card_wrap)
             right_col.append(scroll)
-            paned.set_end_child(right_col)
-            return paned
+            page.append(right_col)
+            return page
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_margin_top(10)
@@ -313,32 +304,28 @@ class NetBtWindow(Gtk.ApplicationWindow):
         scroll.set_child(self.bt_list_box)
 
         if self.layout == "horizontal":
-            paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
-            paned.set_margin_top(10)
-            paned.set_margin_bottom(8)
-            paned.set_margin_start(10)
-            paned.set_margin_end(10)
-            paned.set_wide_handle(False)
-            paned.set_resize_start_child(False)
-            paned.set_shrink_start_child(True)
-            paned.set_resize_end_child(True)
-            paned.set_shrink_end_child(False)
-            paned.set_position(320)
+            page = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            page.set_homogeneous(True)
+            page.set_margin_top(10)
+            page.set_margin_bottom(8)
+            page.set_margin_start(10)
+            page.set_margin_end(10)
 
             left_scroll = Gtk.ScrolledWindow()
             left_scroll.set_propagate_natural_width(False)
+            left_scroll.set_hexpand(True)
             left_scroll.set_vexpand(True)
             left_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
             left_scroll.set_child(self.bt_summary_box)
-            paned.set_start_child(left_scroll)
+            page.append(left_scroll)
 
             right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             right_col.set_hexpand(True)
             right_col.set_vexpand(True)
             right_col.append(ctrl)
             right_col.append(scroll)
-            paned.set_end_child(right_col)
-            return paned
+            page.append(right_col)
+            return page
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_margin_top(10)
@@ -822,23 +809,44 @@ class NetBtWindow(Gtk.ApplicationWindow):
         self._render_hotspot_panel()
 
     def _on_start_hotspot(self, ifname: str, ssid: str, password: str, band: str) -> None:
+        clean_ssid = ssid.strip()
+
         def _work():
             ok, msg = network.start_hotspot(ifname, ssid, password, band)
             if ok:
-                self._hotspot_qr_path = network.generate_hotspot_qr_png(ssid.strip(), password)
+                self._hotspot_qr_path = network.generate_hotspot_qr_png(clean_ssid, password)
             return ok, msg
 
         def _done(res) -> None:
             ok, msg = res
             self.set_status(msg if ok else f"Error: {msg}")
+            if ok:
+                notify.notify_event(
+                    "Hotspot Started",
+                    clean_ssid,
+                    icon="network-wireless-hotspot",
+                    sync_key=f"nm-dev-{ifname}",
+                )
+            else:
+                notify.notify_event(
+                    "Hotspot Failed",
+                    msg,
+                    icon="dialog-error",
+                    sync_key=f"nm-dev-{ifname}",
+                )
             self.refresh_network(rescan=False)
 
-        self._run_bg(_work, _done, f"Starting Hotspot '{ssid.strip()}'...")
+        self._run_bg(_work, _done, f"Starting Hotspot '{clean_ssid}'...")
 
     def _on_stop_hotspot(self, ref: str) -> None:
         self._hotspot_qr_path = None
         self._hotspot_expanded = False
-        self._run_net_action(lambda: network.stop_hotspot(ref), "Stopping Hotspot...")
+        dev = self._net_status.wifi_device or "wifi"
+        self._run_net_action(
+            lambda: network.stop_hotspot(ref),
+            "Stopping Hotspot...",
+            notify_info=("Hotspot Stopped", self._net_status.hotspot_ssid or dev, "network-wireless-offline", f"nm-dev-{dev}"),
+        )
 
     # --- Wi-Fi List & Expandable Options ---
 
@@ -913,8 +921,10 @@ class NetBtWindow(Gtk.ApplicationWindow):
                 disc.set_valign(Gtk.Align.CENTER)
                 disc.connect(
                     "clicked",
-                    lambda _b, dev=self._net_status.wifi_device: self._run_net_action(
-                        lambda: network.disconnect_device(dev), "Disconnecting Wi-Fi..."
+                    lambda _b, dev=self._net_status.wifi_device, s=net.ssid: self._run_net_action(
+                        lambda: network.disconnect_device(dev),
+                        "Disconnecting Wi-Fi...",
+                        notify_info=("Wi-Fi Disconnected", f"{s} ({dev})", "network-wireless-offline", f"nm-dev-{dev}"),
                     ),
                 )
                 hbox.append(disc)
@@ -951,10 +961,12 @@ class NetBtWindow(Gtk.ApplicationWindow):
         self.set_status(f"Showing {len(self._wifi_list)} Wi-Fi network(s)")
 
     def _on_wifi_quick_connect(self, net: network.WifiNetwork) -> None:
+        dev = self._net_status.wifi_device or "wifi"
         if net.saved_uuid or net.security in ("Open", "--"):
             self._run_net_action(
                 lambda: network.connect_wifi(net.ssid),
                 f"Connecting to {net.ssid}...",
+                notify_info=("Wi-Fi Connected", f"{net.ssid} ({dev})", "network-wireless-connected", f"nm-dev-{dev}"),
             )
         else:
             self._expanded_ssid = net.ssid
@@ -1179,6 +1191,7 @@ class NetBtWindow(Gtk.ApplicationWindow):
         self._run_net_action(
             lambda: network.forget_connection(ref, is_uuid=is_uuid),
             f"Forgetting {ssid}...",
+            notify_info=("Wi-Fi Profile Forgotten", ssid, "network-wireless-offline", f"nm-forget-{ssid}"),
         )
 
     def _run_net_action(
@@ -1186,10 +1199,17 @@ class NetBtWindow(Gtk.ApplicationWindow):
         fn: Callable[[], tuple[bool, str]],
         pending_msg: str,
         invalidate_ssid: str | None = None,
+        notify_info: tuple[str, str, str, str] | None = None,
     ) -> None:
         def _done(res) -> None:
             ok, msg = res
             self.set_status(msg if ok else f"Error: {msg}")
+            if notify_info is not None:
+                title, body, icon, sync_key = notify_info
+                if ok:
+                    notify.notify_event(title, body, icon=icon, sync_key=sync_key)
+                else:
+                    notify.notify_event("Network Error", msg, icon="dialog-error", sync_key=sync_key)
             if invalidate_ssid:
                 self._wifi_details_cache.pop(invalidate_ssid, None)
             self.refresh_network(rescan=False)
@@ -1216,12 +1236,18 @@ class NetBtWindow(Gtk.ApplicationWindow):
 
     def refresh_bluetooth(self) -> None:
         def _work():
-            return bluetooth.get_bluetooth_state(self._bt_seen_rssi)
+            adapter, devices = bluetooth.get_bluetooth_state(self._bt_seen_rssi)
+            audio_map: dict[str, audio.BluetoothAudioState | None] = {}
+            for d in devices:
+                if d.connected:
+                    audio_map[d.mac] = audio.get_bt_audio_state(d.mac)
+            return adapter, devices, audio_map
 
         def _done(res) -> None:
-            adapter, devices = res
+            adapter, devices, audio_map = res
             self._bt_adapter = adapter
             self._bt_devices = devices
+            self._bt_audio_cache = audio_map
             self._render_bt_controls()
             self._render_bt_devices()
 
@@ -1298,6 +1324,21 @@ class NetBtWindow(Gtk.ApplicationWindow):
                 cmac = Gtk.Label(label=f"  {d.mac}", xalign=0.0)
                 cmac.add_css_class("dim-label")
                 status_card.append(cmac)
+
+                astate = self._bt_audio_cache.get(d.mac)
+                if astate is not None:
+                    active_prof = next((p.label for p in astate.profiles if p.active), astate.active_profile)
+                    sink_tag = "Default Sink ✓" if astate.is_default_sink else "Not Default Sink"
+                    vol_tag = (
+                        f"Muted"
+                        if astate.muted
+                        else (f"Vol {astate.volume_pct}%" if astate.volume_pct is not None else "")
+                    )
+                    abits = [x for x in (active_prof, sink_tag, vol_tag) if x]
+                    albl = Gtk.Label(label=f"  󰋋 {' · '.join(abits)}", xalign=0.0)
+                    albl.add_css_class("accent-label" if astate.is_default_sink else "dim-label")
+                    albl.set_wrap(True)
+                    status_card.append(albl)
         else:
             none_lbl = Gtk.Label(label="No active connection", xalign=0.0)
             none_lbl.add_css_class("dim-label")
@@ -1458,7 +1499,9 @@ class NetBtWindow(Gtk.ApplicationWindow):
                 btn.connect(
                     "clicked",
                     lambda _b, d=dev: self._run_bt_action(
-                        lambda: bluetooth.disconnect_device(d), f"Disconnecting {d.name}..."
+                        lambda: bluetooth.disconnect_device(d),
+                        f"Disconnecting {d.name}...",
+                        notify_info=("Bluetooth Disconnected", f"{d.name} ({d.mac})", "bluetooth-disabled", f"bt-conn-{d.mac}"),
                     ),
                 )
                 hbox.append(btn)
@@ -1469,7 +1512,9 @@ class NetBtWindow(Gtk.ApplicationWindow):
                 btn.connect(
                     "clicked",
                     lambda _b, d=dev: self._run_bt_action(
-                        lambda: bluetooth.connect_device(d), f"Connecting to {d.name}..."
+                        lambda: bluetooth.connect_device(d),
+                        f"Connecting to {d.name}...",
+                        notify_info=("Bluetooth Connected", f"{d.name} ({d.mac})", "bluetooth-active", f"bt-conn-{d.mac}"),
                     ),
                 )
                 hbox.append(btn)
@@ -1480,7 +1525,9 @@ class NetBtWindow(Gtk.ApplicationWindow):
                 btn.connect(
                     "clicked",
                     lambda _b, d=dev: self._run_bt_action(
-                        lambda: bluetooth.pair_device(d), f"Pairing {d.name}..."
+                        lambda: bluetooth.pair_device(d),
+                        f"Pairing {d.name}...",
+                        notify_info=("Bluetooth Paired", f"{d.name} ({d.mac})", "bluetooth", f"bt-pair-{d.mac}"),
                     ),
                 )
                 hbox.append(btn)
@@ -1493,7 +1540,9 @@ class NetBtWindow(Gtk.ApplicationWindow):
                 rem.connect(
                     "clicked",
                     lambda _b, d=dev: self._run_bt_action(
-                        lambda: bluetooth.remove_device(d), f"Removing {d.name}..."
+                        lambda: bluetooth.remove_device(d),
+                        f"Removing {d.name}...",
+                        notify_info=("Bluetooth Unpaired", f"{d.name} ({d.mac})", "bluetooth-disabled", f"bt-pair-{d.mac}"),
                     ),
                 )
                 hbox.append(rem)
@@ -1583,12 +1632,133 @@ class NetBtWindow(Gtk.ApplicationWindow):
         cp_btn.connect("clicked", lambda _b, mac=dev.mac: _copy_text(mac, self.set_status))
         actions.append(cp_btn)
 
+        astate = self._bt_audio_cache.get(dev.mac) if dev.connected else None
+        if astate is not None:
+            audio_hdr = Gtk.Label(
+                label=f"󰋋  Audio Output & Profiles ({astate.card_name})",
+                xalign=0.0,
+            )
+            audio_hdr.add_css_class("accent-label")
+            drawer.append(audio_hdr)
+
+            out_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            drawer.append(out_row)
+
+            if astate.sink_name:
+                def_btn = Gtk.Button(
+                    label="✓ Default Sink" if astate.is_default_sink else "Set Default Sink"
+                )
+                def_btn.add_css_class("action-btn")
+                if astate.is_default_sink:
+                    def_btn.add_css_class("active-toggle")
+                def_btn.connect(
+                    "clicked",
+                    lambda _b, s=astate.sink_name, d=dev: self._run_bt_action(
+                        lambda: audio.set_default_sink(s, move_streams=True),
+                        f"Setting {d.name} as default audio sink...",
+                        notify_info=("Default Audio Sink", f"Output switched to {d.name}", "audio-headphones", f"bt-audio-sink-{d.mac}"),
+                    ),
+                )
+                out_row.append(def_btn)
+
+                if astate.is_default_sink and astate.laptop_sink_name:
+                    spk_btn = Gtk.Button(label=astate.laptop_sink_label)
+                    spk_btn.add_css_class("action-btn")
+                    spk_btn.connect(
+                        "clicked",
+                        lambda _b, ls=astate.laptop_sink_name, lbl=astate.laptop_sink_label, d=dev: self._run_bt_action(
+                            lambda: audio.set_default_sink(ls, move_streams=True),
+                            f"Switching output to {lbl}...",
+                            notify_info=("Default Audio Sink", f"Output switched to {lbl}", "audio-speakers", f"bt-audio-sink-{d.mac}"),
+                        ),
+                    )
+                    out_row.append(spk_btn)
+
+                mute_btn = Gtk.Button(label="Unmute" if astate.muted else "Mute")
+                mute_btn.add_css_class("danger-btn" if astate.muted else "action-btn")
+                mute_btn.connect(
+                    "clicked",
+                    lambda _b, s=astate.sink_name, nxt=not astate.muted: self._run_bt_action(
+                        lambda: audio.set_sink_mute(s, nxt),
+                        f"{'Muting' if nxt else 'Unmuting'} {dev.name}...",
+                    ),
+                )
+                out_row.append(mute_btn)
+
+                vdown = Gtk.Button(label="-10%")
+                vdown.add_css_class("action-btn")
+                vdown.connect(
+                    "clicked",
+                    lambda _b, s=astate.sink_name: self._run_bt_action(
+                        lambda: audio.adjust_sink_volume(s, -10),
+                        "Lowering volume...",
+                    ),
+                )
+                out_row.append(vdown)
+
+                v_lbl = Gtk.Label(
+                    label=f"{astate.volume_pct}%" if astate.volume_pct is not None else "?%",
+                )
+                v_lbl.add_css_class("dim-label")
+                out_row.append(v_lbl)
+
+                vup = Gtk.Button(label="+10%")
+                vup.add_css_class("action-btn")
+                vup.connect(
+                    "clicked",
+                    lambda _b, s=astate.sink_name: self._run_bt_action(
+                        lambda: audio.adjust_sink_volume(s, 10),
+                        "Raising volume...",
+                    ),
+                )
+                out_row.append(vup)
+
+            if astate.profiles:
+                prof_flow = Gtk.FlowBox()
+                prof_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+                prof_flow.set_column_spacing(6)
+                prof_flow.set_row_spacing(4)
+                prof_flow.set_max_children_per_line(4)
+                drawer.append(prof_flow)
+
+                for prof in astate.profiles:
+                    pbtn = Gtk.Button(label=prof.label)
+                    pbtn.set_tooltip_text(prof.description)
+                    pbtn.add_css_class("action-btn")
+                    if prof.active:
+                        pbtn.add_css_class("active-toggle")
+                    pbtn.connect(
+                        "clicked",
+                        lambda _b, c=astate.card_name, p=prof, d=dev: self._run_bt_action(
+                            lambda: audio.set_card_profile(c, p.name),
+                            f"Switching profile to {p.label}...",
+                            notify_info=("Bluetooth Audio Profile", f"{d.name}: {p.label}", "audio-card", f"bt-audio-prof-{d.mac}"),
+                        ),
+                    )
+                    prof_flow.insert(pbtn, -1)
+
         return drawer
 
-    def _run_bt_action(self, fn: Callable[[], tuple[bool, str]], pending_msg: str) -> None:
+    def _run_bt_action(
+        self,
+        fn: Callable[[], tuple[bool, str]],
+        pending_msg: str,
+        notify_info: tuple[str, str, str, str] | None = None,
+    ) -> None:
         def _done(res) -> None:
             ok, msg = res
             self.set_status(msg if ok else f"Error: {msg}")
+            if ok and notify_info is not None:
+                title, body, icon, sync_key = notify_info
+                notify.notify_event(title, body, icon=icon, sync_key=sync_key)
+            elif not ok and notify_info is not None:
+                notify.notify_event(
+                    "Bluetooth Action Failed",
+                    msg,
+                    icon="dialog-error",
+                    urgency="normal",
+                    sync_key=notify_info[3],
+                )
             self.refresh_bluetooth()
 
         self._run_bg(fn, _done, pending_msg)
