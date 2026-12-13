@@ -1,7 +1,7 @@
 # Maintainer: laperex
 pkgname=net-bt-panel
 pkgver=0.3.0
-pkgrel=1
+pkgrel=2
 pkgdesc="GTK4 Network, LAN Discovery, Hotspot, and Bluetooth manager synced with theme-switch"
 arch=('any')
 license=('MIT')

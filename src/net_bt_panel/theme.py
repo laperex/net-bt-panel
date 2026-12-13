@@ -319,6 +319,12 @@ switch:checked slider {{
     padding: 7px 6px 4px 6px;
 }}
 
+paned > separator {{
+    background-color: alpha(@primary, 0.28);
+    min-width: 1px;
+    margin: 0px 4px;
+}}
+
 .status-bar {{
     border-top: 1px solid alpha(@primary, 0.35);
     padding: 5px 10px;

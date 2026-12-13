@@ -5,7 +5,7 @@ A Catppuccin-styled, square-edged GTK4 control panel for **Network**, **LAN Host
 ## Features
 
 - **Theme-Switch Sync (`theme.py`):** Reads `~/.local/state/theme-switch/palette.json` (with fallback to `~/.config/gtk-4.0/theme-colors.css`) and watches config directories via `Gio.FileMonitor` so theme changes apply live without restarting.
-- **Horizontal Two-Column Default + Revertable Vertical Mode:** Opens wide and compact vertically (`880×450`) with controls/summary on the left and full-height scrollable Wi-Fi/Bluetooth lists on the right. Pass `--vertical` (or `NET_BT_LAYOUT=vertical`) to switch back to the single-column `510×610` layout anytime.
+- **Horizontal Two-Column Default + Revertable Vertical Mode:** Designed for Niri's `0.47 × 0.42` floating proportions (`1160×620` fallback). The left pane shows interface status, local IPs, adapter summary, and LAN host discovery, while the wider right pane holds main controls (`Switch`, `Scan`, `Hotspot`) and the full-height scrollable Wi-Fi / Bluetooth lists. Pass `--vertical` (or `NET_BT_LAYOUT=vertical`) to switch back to single-column vertical mode anytime.
 - **Network Tab (`network.py`, `lan.py`):**
   - Displays all active local interfaces (`IPv4`, `IPv6`, default gateway) with one-click **Copy IP** and Ethernet `Connect`/`Disconnect`.
   - **LAN Hosts Discovery:** Unprivileged `nmap -sn -oX -` merged with `ip -j neigh show` showing IP, hostname, MAC, vendor, latency, `[THIS DEVICE]` / `[GATEWAY]`, and IP copy.
@@ -37,7 +37,7 @@ makepkg -si
 ## Usage & CLI Flags
 
 ```bash
-net-bt-panel                    # Open Network tab (horizontal layout, 880x450)
+net-bt-panel                    # Open Network tab (horizontal two-column layout)
 net-bt-panel --bluetooth        # Open Bluetooth tab
 net-bt-panel --vertical         # Open in revertable single-column vertical layout (510x610)
 NET_BT_LAYOUT=vertical net-bt-panel

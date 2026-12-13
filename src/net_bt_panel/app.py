@@ -71,7 +71,7 @@ class NetBtWindow(Gtk.ApplicationWindow):
         super().__init__(application=app, title="Network & Bluetooth")
         self.layout = layout if layout in ("horizontal", "vertical") else "horizontal"
         if self.layout == "horizontal":
-            self.set_default_size(880, 450)
+            self.set_default_size(1160, 620)
         else:
             self.set_default_size(510, 610)
         self.set_resizable(True)
@@ -171,14 +171,14 @@ class NetBtWindow(Gtk.ApplicationWindow):
     # ---------- Network Page ----------
 
     def _build_wifi_page(self) -> Gtk.Widget:
-        # Card 1: Ethernet & Local IPs + compact LAN / Hotspot toggles
+        # Card 1: Network Status & Local IPs + LAN Hosts Discovery trigger (left side in horizontal)
         net_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
         net_card.add_css_class("section-card")
 
         top_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         net_card.append(top_hdr)
 
-        net_title = Gtk.Label(label="󰈀  Network & Local IPs", xalign=0.0)
+        net_title = Gtk.Label(label="󰈀  Status & Local IPs", xalign=0.0)
         net_title.add_css_class("section-title")
         net_title.set_hexpand(True)
         top_hdr.append(net_title)
@@ -188,11 +188,6 @@ class NetBtWindow(Gtk.ApplicationWindow):
         self.lan_toggle_btn.connect("clicked", self._on_toggle_lan_panel)
         top_hdr.append(self.lan_toggle_btn)
 
-        self.hs_toggle_btn = Gtk.Button(label="󱜠 Hotspot")
-        self.hs_toggle_btn.add_css_class("action-btn")
-        self.hs_toggle_btn.connect("clicked", self._on_toggle_hotspot_panel)
-        top_hdr.append(self.hs_toggle_btn)
-
         self.eth_ip_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         net_card.append(self.eth_ip_box)
 
@@ -200,18 +195,19 @@ class NetBtWindow(Gtk.ApplicationWindow):
         self.lan_card_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.lan_card_wrap.set_visible(False)
 
-        # Collapsible Hotspot card (hidden unless toggled or active)
-        self.hs_card_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        self.hs_card_wrap.set_visible(False)
-
-        # Card 2: Wi-Fi Control Bar
-        wifi_ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        # Card 2: Wi-Fi Control Bar (with Hotspot button on the right side)
+        wifi_ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         wifi_ctrl.add_css_class("section-card")
 
         w_title = Gtk.Label(label="󰤨  Wi-Fi", xalign=0.0)
         w_title.add_css_class("section-title")
         w_title.set_hexpand(True)
         wifi_ctrl.append(w_title)
+
+        self.hs_toggle_btn = Gtk.Button(label="󱜠 Hotspot")
+        self.hs_toggle_btn.add_css_class("action-btn")
+        self.hs_toggle_btn.connect("clicked", self._on_toggle_hotspot_panel)
+        wifi_ctrl.append(self.hs_toggle_btn)
 
         self.wifi_scan_btn = Gtk.Button(label="󰑓 Scan")
         self.wifi_scan_btn.add_css_class("action-btn")
@@ -222,6 +218,10 @@ class NetBtWindow(Gtk.ApplicationWindow):
         self.wifi_switch.set_valign(Gtk.Align.CENTER)
         self._wifi_switch_sig = self.wifi_switch.connect("state-set", self._on_wifi_switch)
         wifi_ctrl.append(self.wifi_switch)
+
+        # Collapsible Hotspot card (right side when toggled or active)
+        self.hs_card_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.hs_card_wrap.set_visible(False)
 
         # Scrollable Wi-Fi ListBox
         scroll = Gtk.ScrolledWindow()
@@ -235,32 +235,37 @@ class NetBtWindow(Gtk.ApplicationWindow):
         scroll.set_child(self.wifi_list_box)
 
         if self.layout == "horizontal":
-            page = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            page.set_margin_top(10)
-            page.set_margin_bottom(8)
-            page.set_margin_start(10)
-            page.set_margin_end(10)
+            paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+            paned.set_margin_top(10)
+            paned.set_margin_bottom(8)
+            paned.set_margin_start(10)
+            paned.set_margin_end(10)
+            paned.set_wide_handle(False)
+            paned.set_resize_start_child(False)
+            paned.set_shrink_start_child(True)
+            paned.set_resize_end_child(True)
+            paned.set_shrink_end_child(False)
+            paned.set_position(370)
 
             left_scroll = Gtk.ScrolledWindow()
-            left_scroll.set_size_request(365, -1)
+            left_scroll.set_propagate_natural_width(False)
             left_scroll.set_vexpand(True)
-            left_scroll.set_hexpand(False)
             left_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-            page.append(left_scroll)
 
             left_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             left_col.append(net_card)
             left_col.append(self.lan_card_wrap)
-            left_col.append(self.hs_card_wrap)
             left_scroll.set_child(left_col)
+            paned.set_start_child(left_scroll)
 
             right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             right_col.set_hexpand(True)
             right_col.set_vexpand(True)
             right_col.append(wifi_ctrl)
+            right_col.append(self.hs_card_wrap)
             right_col.append(scroll)
-            page.append(right_col)
-            return page
+            paned.set_end_child(right_col)
+            return paned
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_margin_top(10)
@@ -269,8 +274,8 @@ class NetBtWindow(Gtk.ApplicationWindow):
         box.set_margin_end(10)
         box.append(net_card)
         box.append(self.lan_card_wrap)
-        box.append(self.hs_card_wrap)
         box.append(wifi_ctrl)
+        box.append(self.hs_card_wrap)
         box.append(scroll)
         return box
 
@@ -295,7 +300,7 @@ class NetBtWindow(Gtk.ApplicationWindow):
         self._bt_switch_sig = self.bt_switch.connect("state-set", self._on_bt_power_switch)
         ctrl.append(self.bt_switch)
 
-        self.bt_summary_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.bt_summary_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
 
         scroll = Gtk.ScrolledWindow()
         scroll.set_vexpand(True)
@@ -308,22 +313,32 @@ class NetBtWindow(Gtk.ApplicationWindow):
         scroll.set_child(self.bt_list_box)
 
         if self.layout == "horizontal":
-            page = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            page.set_margin_top(10)
-            page.set_margin_bottom(8)
-            page.set_margin_start(10)
-            page.set_margin_end(10)
+            paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+            paned.set_margin_top(10)
+            paned.set_margin_bottom(8)
+            paned.set_margin_start(10)
+            paned.set_margin_end(10)
+            paned.set_wide_handle(False)
+            paned.set_resize_start_child(False)
+            paned.set_shrink_start_child(True)
+            paned.set_resize_end_child(True)
+            paned.set_shrink_end_child(False)
+            paned.set_position(320)
 
-            left_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            left_col.set_size_request(295, -1)
-            left_col.set_hexpand(False)
-            left_col.set_vexpand(True)
-            left_col.append(ctrl)
-            left_col.append(self.bt_summary_box)
-            page.append(left_col)
+            left_scroll = Gtk.ScrolledWindow()
+            left_scroll.set_propagate_natural_width(False)
+            left_scroll.set_vexpand(True)
+            left_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            left_scroll.set_child(self.bt_summary_box)
+            paned.set_start_child(left_scroll)
 
-            page.append(scroll)
-            return page
+            right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            right_col.set_hexpand(True)
+            right_col.set_vexpand(True)
+            right_col.append(ctrl)
+            right_col.append(scroll)
+            paned.set_end_child(right_col)
+            return paned
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_margin_top(10)
@@ -458,6 +473,22 @@ class NetBtWindow(Gtk.ApplicationWindow):
             self.lan_toggle_btn.remove_css_class("active-toggle")
 
         _clear_children(self.eth_ip_box)
+
+        wifi_state_txt = (
+            f"AP Hotspot active: {st.hotspot_ssid}"
+            if st.hotspot_active
+            else (
+                f"Wi-Fi Connected: {st.active_wifi_ssid}"
+                if st.active_wifi_ssid
+                else ("Wi-Fi Disconnected" if st.wifi_enabled else "Wi-Fi Radio Off")
+            )
+        )
+        wifi_st_lbl = Gtk.Label(label=wifi_state_txt, xalign=0.0)
+        wifi_st_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        wifi_st_lbl.add_css_class(
+            "ok-label" if (st.active_wifi_ssid or st.hotspot_active) else "dim-label"
+        )
+        self.eth_ip_box.append(wifi_st_lbl)
 
         if st.ethernet_device:
             eth_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -1215,28 +1246,46 @@ class NetBtWindow(Gtk.ApplicationWindow):
         if self.layout != "horizontal":
             return
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
-        card.add_css_class("section-card")
-        self.bt_summary_box.append(card)
+        adapter_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        adapter_card.add_css_class("section-card")
+        self.bt_summary_box.append(adapter_card)
 
         hdr = Gtk.Label(label=f"Adapter: {ad.alias or 'hci0'}", xalign=0.0)
         hdr.add_css_class("section-title")
-        card.append(hdr)
+        hdr.set_ellipsize(Pango.EllipsizeMode.END)
+        adapter_card.append(hdr)
 
         mac_lbl = Gtk.Label(label=ad.address or "Unknown MAC", xalign=0.0)
         mac_lbl.add_css_class("dim-label")
-        card.append(mac_lbl)
+        adapter_card.append(mac_lbl)
+
+        power_txt = "Powered: ON · Scanning" if (ad.powered and ad.discovering) else (
+            "Powered: ON · Idle" if ad.powered else "Powered: OFF"
+        )
+        pwr_lbl = Gtk.Label(label=power_txt, xalign=0.0)
+        pwr_lbl.add_css_class("ok-label" if ad.powered else "dim-label")
+        adapter_card.append(pwr_lbl)
+
+        status_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        status_card.add_css_class("section-card")
+        self.bt_summary_box.append(status_card)
+
+        st_hdr = Gtk.Label(label="Device Status", xalign=0.0)
+        st_hdr.add_css_class("section-title")
+        status_card.append(st_hdr)
 
         connected = [d for d in self._bt_devices if d.connected]
         in_range_cnt = sum(1 for d in self._bt_devices if d.in_range)
         paired_cnt = sum(1 for d in self._bt_devices if d.paired)
+        blocked_cnt = sum(1 for d in self._bt_devices if d.blocked)
 
         stats = Gtk.Label(
-            label=f"Paired: {paired_cnt} · In range: {in_range_cnt}",
+            label=f"Paired: {paired_cnt} · In range: {in_range_cnt} · Blocked: {blocked_cnt}",
             xalign=0.0,
         )
         stats.add_css_class("dim-label")
-        card.append(stats)
+        stats.set_wrap(True)
+        status_card.append(stats)
 
         if connected:
             for d in connected:
@@ -1244,19 +1293,23 @@ class NetBtWindow(Gtk.ApplicationWindow):
                 clbl = Gtk.Label(label=f"● {d.name}{bat}", xalign=0.0)
                 clbl.add_css_class("ok-label")
                 clbl.set_ellipsize(Pango.EllipsizeMode.END)
-                card.append(clbl)
+                status_card.append(clbl)
+
+                cmac = Gtk.Label(label=f"  {d.mac}", xalign=0.0)
+                cmac.add_css_class("dim-label")
+                status_card.append(cmac)
         else:
-            none_lbl = Gtk.Label(label="No active Bluetooth connection", xalign=0.0)
+            none_lbl = Gtk.Label(label="No active connection", xalign=0.0)
             none_lbl.add_css_class("dim-label")
-            card.append(none_lbl)
+            status_card.append(none_lbl)
 
         tip = Gtk.Label(
-            label="Tip: Scan highlights in-range MACs. Click a device row for Trust / Block / Pair controls.",
+            label="Click any device row on the right for Trust / Block / Pair & MAC options.",
             xalign=0.0,
         )
         tip.add_css_class("dim-label")
         tip.set_wrap(True)
-        card.append(tip)
+        status_card.append(tip)
 
     def _on_bt_power_switch(self, _sw: Gtk.Switch, state: bool) -> bool:
         if not state:
