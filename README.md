@@ -46,7 +46,7 @@ net-bt-panel --vertical         # Open in revertable single-column vertical layo
 NET_BT_LAYOUT=vertical net-bt-panel
 ```
 
-Re-running with the same active tab toggles/closes the panel; pressing `Esc` collapses expanded drawers first and then closes the window.
+Re-running with the same active tab toggles/closes the panel; pressing `F5` refreshes everything cleanly, and pressing `Esc` collapses expanded drawers first and then closes the window.
 
 ## Repository Layout
 

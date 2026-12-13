@@ -55,17 +55,15 @@ def _friendly_profile_label(name: str, desc: str) -> str:
         if "sq" in dlow:
             return "LDAC SQ"
         return "LDAC"
-    if "aptx_hd" in low or "aptx-hd" in low:
+    if "aptx_hd" in low or "aptx-hd" in low or "aptx hd" in dlow:
         return "aptX HD"
-    if "aptx_ll" in low or "aptx-ll" in low:
+    if "aptx_ll" in low or "aptx-ll" in low or "aptx ll" in dlow:
         return "aptX LL"
-    if "aptx" in low:
+    if "aptx" in low or "aptx" in dlow:
         return "aptX"
-    if "aac" in low:
-        return "AAC"
-    if low == "a2dp-sink" or ("a2dp" in low and "sbc" in dlow):
-        return "HQ SBC"
-    if "opus" in low:
+    if "aac" in low or "aac" in dlow:
+        return "HQ AAC"
+    if "opus" in low or "opus" in dlow:
         return "Opus"
     if "headset" in low or "hfp" in low or "hsp" in low:
         if "msbc" in low or "msbc" in dlow:
@@ -73,6 +71,8 @@ def _friendly_profile_label(name: str, desc: str) -> str:
         if "cvsd" in low or "cvsd" in dlow:
             return "Headset CVSD"
         return "Headset Mic"
+    if "sbc" in low or "sbc" in dlow or low == "a2dp-sink":
+        return "HQ SBC"
     return name
 
 
@@ -155,6 +155,14 @@ def get_bt_audio_state(mac: str) -> BluetoothAudioState | None:
 
     # Sort highest PipeWire priority first (AAC / SBC-XQ / SBC / HFP), with Off last.
     profiles.sort(key=lambda p: (1 if p.name == "off" else 0, -p.priority, p.label))
+
+    # Guarantee unique dropdown labels if two PipeWire profile keys format similarly.
+    counts: dict[str, int] = {}
+    for p in profiles:
+        counts[p.dropdown_label] = counts.get(p.dropdown_label, 0) + 1
+    for p in profiles:
+        if counts[p.dropdown_label] > 1:
+            p.dropdown_label = f"{p.dropdown_label} [{p.name}]"
 
     rc_def, def_out, _ = _pactl_env_cmd(["get-default-sink"])
     default_sink = def_out.strip() if rc_def == 0 else ""

@@ -177,7 +177,7 @@ class NetBtWindow(Gtk.ApplicationWindow):
         header.append(self.adv_btn)
 
         self.refresh_btn = Gtk.Button(label="󰑐")
-        self.refresh_btn.set_tooltip_text("Refresh everything (Network, Local IPs, Bluetooth, Audio)")
+        self.refresh_btn.set_tooltip_text("Refresh everything (F5)")
         self.refresh_btn.add_css_class("action-btn")
         self.refresh_btn.connect("clicked", lambda _b: self.refresh_all())
         header.append(self.refresh_btn)
@@ -362,6 +362,9 @@ class NetBtWindow(Gtk.ApplicationWindow):
         _keycode: int,
         _state: Gdk.ModifierType,
     ) -> bool:
+        if keyval == Gdk.KEY_F5:
+            self.refresh_all()
+            return True
         if keyval == Gdk.KEY_Escape:
             if self._expanded_ssid or self._expanded_bt_mac or self._lan_expanded or self._hotspot_expanded:
                 self._expanded_ssid = None
