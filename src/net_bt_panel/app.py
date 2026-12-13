@@ -1,0 +1,1414 @@
+"""GTK4 floating UI for Network, LAN Discovery, Hotspot, and Bluetooth."""
+
+from __future__ import annotations
+
+import socket
+import sys
+import threading
+from pathlib import Path
+from typing import Callable
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+from . import bluetooth, lan, network
+from .theme import ThemeWatcher
+
+APP_ID = "org.laperex.netbtpanel"
+
+
+def _clear_children(container: Gtk.Widget) -> None:
+    child = container.get_first_child()
+    while child is not None:
+        nxt = child.get_next_sibling()
+        container.remove(child)
+        child = nxt
+
+
+def _wifi_icon(signal: int, connected: bool) -> str:
+    if connected or signal >= 75:
+        return "󰤨"
+    if signal >= 50:
+        return "󰤥"
+    if signal >= 25:
+        return "󰤢"
+    return "󰤟"
+
+
+def _bt_icon(icon_name: str) -> str:
+    low = icon_name.lower()
+    if "head" in low or "audio" in low:
+        return "󰋋"
+    if "phone" in low:
+        return "󰏲"
+    if "mouse" in low:
+        return "󰍽"
+    if "keyboard" in low:
+        return "󰌌"
+    if "gaming" in low or "joystick" in low:
+        return "󰊗"
+    return "󰂯"
+
+
+def _copy_text(text: str, on_done: Callable[[str], None]) -> None:
+    display = Gdk.Display.get_default()
+    if display is not None:
+        display.get_clipboard().set(text)
+        on_done(f"Copied: {text}")
+
+
+class NetBtWindow(Gtk.ApplicationWindow):
+    def __init__(self, app: Gtk.Application, initial_tab: str = "wifi") -> None:
+        super().__init__(application=app, title="Network & Bluetooth")
+        self.set_default_size(510, 610)
+        self.set_resizable(True)
+        self.add_css_class("netbt-window")
+
+        self.theme_watcher = ThemeWatcher()
+        self.active_tab = initial_tab if initial_tab in ("wifi", "bluetooth") else "wifi"
+
+        # Network & LAN state
+        self._net_status = network.NetworkStatus()
+        self._local_ifaces: list[lan.LocalInterface] = []
+        self._wifi_list: list[network.WifiNetwork] = []
+        self._wifi_details_cache: dict[str, network.WifiProfileDetails] = {}
+        self._expanded_ssid: str | None = None
+        self._focus_pw_ssid: str | None = None
+        self._revealed_psk_ssids: set[str] = set()
+        self._wifi_switch_sig = 0
+
+        self._lan_hosts: list[lan.LanHost] = []
+        self._lan_expanded = False
+        self._lan_scanning = False
+
+        self._hotspot_expanded = False
+        self._hotspot_band = "bg"
+        self._hotspot_qr_path: Path | None = None
+
+        # Bluetooth state
+        self._bt_adapter = bluetooth.BluetoothAdapterState()
+        self._bt_devices: list[bluetooth.BluetoothDevice] = []
+        self._bt_seen_rssi: dict[str, int | None] = {}
+        self._expanded_bt_mac: str | None = None
+        self._bt_switch_sig = 0
+        self._bt_scan_timer_id = 0
+        self._bt_we_started_scan = False
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctrl)
+
+        self._build_ui()
+        self.switch_tab(self.active_tab)
+        self.connect("close-request", self._on_close_request)
+
+    def _build_ui(self) -> None:
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.set_child(root)
+
+        # Header matching original UI
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        header.add_css_class("panel-header")
+        root.append(header)
+
+        self.wifi_tab_btn = Gtk.Button(label="󰤨  Network")
+        self.wifi_tab_btn.add_css_class("tab-btn")
+        self.wifi_tab_btn.connect("clicked", lambda _b: self.switch_tab("wifi"))
+        header.append(self.wifi_tab_btn)
+
+        self.bt_tab_btn = Gtk.Button(label="󰂯  Bluetooth")
+        self.bt_tab_btn.add_css_class("tab-btn")
+        self.bt_tab_btn.connect("clicked", lambda _b: self.switch_tab("bluetooth"))
+        header.append(self.bt_tab_btn)
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        header.append(spacer)
+
+        self.adv_btn = Gtk.Button(label="󰒓")
+        self.adv_btn.set_tooltip_text("Open nm-connection-editor")
+        self.adv_btn.add_css_class("action-btn")
+        self.adv_btn.connect("clicked", self._on_open_nm_editor)
+        header.append(self.adv_btn)
+
+        close_btn = Gtk.Button(label="✕")
+        close_btn.set_tooltip_text("Close (Esc)")
+        close_btn.add_css_class("danger-btn")
+        close_btn.connect("clicked", lambda _b: self.get_application().quit())
+        header.append(close_btn)
+
+        # Content Stack
+        self.stack = Gtk.Stack()
+        self.stack.set_vexpand(True)
+        self.stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        root.append(self.stack)
+
+        self.stack.add_named(self._build_wifi_page(), "wifi")
+        self.stack.add_named(self._build_bt_page(), "bluetooth")
+
+        # Bottom status bar
+        self.status_label = Gtk.Label(label="Ready")
+        self.status_label.set_xalign(0.0)
+        self.status_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.status_label.add_css_class("status-bar")
+        root.append(self.status_label)
+
+    # ---------- Network Page ----------
+
+    def _build_wifi_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_margin_top(10)
+        box.set_margin_bottom(8)
+        box.set_margin_start(10)
+        box.set_margin_end(10)
+
+        # Card 1: Ethernet & Local IPs + compact LAN / Hotspot toggles
+        net_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        net_card.add_css_class("section-card")
+        box.append(net_card)
+
+        top_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        net_card.append(top_hdr)
+
+        net_title = Gtk.Label(label="󰈀  Network & Local IPs", xalign=0.0)
+        net_title.add_css_class("section-title")
+        net_title.set_hexpand(True)
+        top_hdr.append(net_title)
+
+        self.lan_toggle_btn = Gtk.Button(label="󰍉 LAN Hosts")
+        self.lan_toggle_btn.add_css_class("action-btn")
+        self.lan_toggle_btn.connect("clicked", self._on_toggle_lan_panel)
+        top_hdr.append(self.lan_toggle_btn)
+
+        self.hs_toggle_btn = Gtk.Button(label="󱜠 Hotspot")
+        self.hs_toggle_btn.add_css_class("action-btn")
+        self.hs_toggle_btn.connect("clicked", self._on_toggle_hotspot_panel)
+        top_hdr.append(self.hs_toggle_btn)
+
+        self.eth_ip_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        net_card.append(self.eth_ip_box)
+
+        # Collapsible LAN discovery card (hidden until toggled)
+        self.lan_card_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.lan_card_wrap.set_visible(False)
+        box.append(self.lan_card_wrap)
+
+        # Collapsible Hotspot card (hidden unless toggled or active)
+        self.hs_card_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.hs_card_wrap.set_visible(False)
+        box.append(self.hs_card_wrap)
+
+        # Card 2: Wi-Fi Control Bar
+        wifi_ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        wifi_ctrl.add_css_class("section-card")
+        box.append(wifi_ctrl)
+
+        w_title = Gtk.Label(label="󰤨  Wi-Fi", xalign=0.0)
+        w_title.add_css_class("section-title")
+        w_title.set_hexpand(True)
+        wifi_ctrl.append(w_title)
+
+        self.wifi_scan_btn = Gtk.Button(label="󰑓 Scan")
+        self.wifi_scan_btn.add_css_class("action-btn")
+        self.wifi_scan_btn.connect("clicked", lambda _b: self.refresh_network(rescan=True))
+        wifi_ctrl.append(self.wifi_scan_btn)
+
+        self.wifi_switch = Gtk.Switch()
+        self.wifi_switch.set_valign(Gtk.Align.CENTER)
+        self._wifi_switch_sig = self.wifi_switch.connect("state-set", self._on_wifi_switch)
+        wifi_ctrl.append(self.wifi_switch)
+
+        # Scrollable Wi-Fi ListBox
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box.append(scroll)
+
+        self.wifi_list_box = Gtk.ListBox()
+        self.wifi_list_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.wifi_list_box.add_css_class("item-list")
+        scroll.set_child(self.wifi_list_box)
+
+        return box
+
+    # ---------- Bluetooth Page ----------
+
+    def _build_bt_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_margin_top(10)
+        box.set_margin_bottom(8)
+        box.set_margin_start(10)
+        box.set_margin_end(10)
+
+        ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ctrl.add_css_class("section-card")
+        box.append(ctrl)
+
+        bt_title = Gtk.Label(label="󰂯  Bluetooth", xalign=0.0)
+        bt_title.add_css_class("section-title")
+        bt_title.set_hexpand(True)
+        ctrl.append(bt_title)
+
+        self.bt_scan_btn = Gtk.Button(label="󰂰 Scan")
+        self.bt_scan_btn.add_css_class("action-btn")
+        self.bt_scan_btn.connect("clicked", self._on_bt_scan_toggle)
+        ctrl.append(self.bt_scan_btn)
+
+        self.bt_switch = Gtk.Switch()
+        self.bt_switch.set_valign(Gtk.Align.CENTER)
+        self._bt_switch_sig = self.bt_switch.connect("state-set", self._on_bt_power_switch)
+        ctrl.append(self.bt_switch)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box.append(scroll)
+
+        self.bt_list_box = Gtk.ListBox()
+        self.bt_list_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.bt_list_box.add_css_class("item-list")
+        scroll.set_child(self.bt_list_box)
+
+        return box
+
+    # ---------- Shared Helpers ----------
+
+    def _on_key_pressed(
+        self,
+        _ctrl: Gtk.EventControllerKey,
+        keyval: int,
+        _keycode: int,
+        _state: Gdk.ModifierType,
+    ) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            if self._expanded_ssid or self._expanded_bt_mac or self._lan_expanded or self._hotspot_expanded:
+                self._expanded_ssid = None
+                self._expanded_bt_mac = None
+                self._lan_expanded = False
+                if not self._net_status.hotspot_active:
+                    self._hotspot_expanded = False
+                self._render_lan_panel()
+                self._render_hotspot_panel()
+                self._render_wifi_list()
+                self._render_bt_devices()
+                return True
+            self.get_application().quit()
+            return True
+        return False
+
+    def _on_close_request(self, _win: Gtk.Window) -> bool:
+        self._stop_bt_scan_timer()
+        if self._bt_we_started_scan and self._bt_adapter.discovering:
+            threading.Thread(
+                target=bluetooth.stop_discovery,
+                args=(self._bt_adapter.path,),
+                daemon=True,
+            ).start()
+        return False
+
+    def set_status(self, message: str) -> None:
+        self.status_label.set_text(message or "Ready")
+
+    def _run_bg(
+        self,
+        work: Callable[[], object],
+        on_done: Callable[[object], None],
+        status_msg: str | None = None,
+    ) -> None:
+        if status_msg:
+            self.set_status(status_msg)
+
+        def _worker() -> None:
+            result = work()
+            GLib.idle_add(lambda: (on_done(result), False)[1])
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def switch_tab(self, tab: str) -> None:
+        self.active_tab = tab if tab in ("wifi", "bluetooth") else "wifi"
+        self.stack.set_visible_child_name(self.active_tab)
+        self.wifi_tab_btn.remove_css_class("active-tab")
+        self.bt_tab_btn.remove_css_class("active-tab")
+        if self.active_tab == "wifi":
+            self.wifi_tab_btn.add_css_class("active-tab")
+            self.adv_btn.set_visible(True)
+            self.refresh_network(rescan=False)
+        else:
+            self.bt_tab_btn.add_css_class("active-tab")
+            self.adv_btn.set_visible(False)
+            self.refresh_bluetooth()
+
+    def _on_open_nm_editor(self, _btn: Gtk.Button) -> None:
+        ok, msg = network.open_connection_editor()
+        self.set_status(msg if ok else f"Error: {msg}")
+
+    # =========================================================================
+    # NETWORK TAB RENDERING & ACTIONS
+    # =========================================================================
+
+    def refresh_network(self, rescan: bool = False) -> None:
+        def _work():
+            st = network.get_network_status()
+            ifaces = lan.get_local_interfaces()
+            wifis = network.list_wifi_networks(rescan=rescan) if st.wifi_enabled else []
+            return st, ifaces, wifis
+
+        def _done(res) -> None:
+            st, ifaces, wifis = res
+            self._net_status = st
+            self._local_ifaces = ifaces
+            self._wifi_list = wifis
+            if st.hotspot_active:
+                self._hotspot_expanded = True
+            self._render_eth_and_ips()
+            self._render_lan_panel()
+            self._render_hotspot_panel()
+            self._render_wifi_list()
+
+        self._run_bg(
+            _work,
+            _done,
+            "Scanning Wi-Fi..." if rescan else "Refreshing network...",
+        )
+
+    def _render_eth_and_ips(self) -> None:
+        st = self._net_status
+        self.wifi_scan_btn.set_sensitive(st.wifi_enabled)
+        self.wifi_switch.handler_block(self._wifi_switch_sig)
+        self.wifi_switch.set_active(st.wifi_enabled)
+        self.wifi_switch.set_state(st.wifi_enabled)
+        self.wifi_switch.handler_unblock(self._wifi_switch_sig)
+
+        if st.hotspot_active:
+            self.hs_toggle_btn.set_label("󱜠 Hotspot: ON")
+            self.hs_toggle_btn.add_css_class("active-toggle")
+        else:
+            self.hs_toggle_btn.set_label("󱜠 Hotspot")
+            if self._hotspot_expanded:
+                self.hs_toggle_btn.add_css_class("active-toggle")
+            else:
+                self.hs_toggle_btn.remove_css_class("active-toggle")
+
+        if self._lan_expanded:
+            self.lan_toggle_btn.add_css_class("active-toggle")
+        else:
+            self.lan_toggle_btn.remove_css_class("active-toggle")
+
+        _clear_children(self.eth_ip_box)
+
+        if st.ethernet_device:
+            eth_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.eth_ip_box.append(eth_row)
+            eth_lbl = Gtk.Label(
+                label=f"Ethernet {st.ethernet_device} ({st.ethernet_state})",
+                xalign=0.0,
+            )
+            eth_lbl.set_hexpand(True)
+            eth_lbl.add_css_class("ok-label" if st.ethernet_state == "connected" else "dim-label")
+            eth_row.append(eth_lbl)
+
+            if st.ethernet_state == "connected":
+                btn = Gtk.Button(label="Disconnect")
+                btn.add_css_class("danger-btn")
+                btn.connect(
+                    "clicked",
+                    lambda _b, d=st.ethernet_device: self._run_net_action(
+                        lambda: network.disconnect_device(d), "Disconnecting Ethernet..."
+                    ),
+                )
+                eth_row.append(btn)
+            elif st.ethernet_state == "disconnected":
+                btn = Gtk.Button(label="Connect")
+                btn.add_css_class("action-btn")
+                btn.connect(
+                    "clicked",
+                    lambda _b, d=st.ethernet_device: self._run_net_action(
+                        lambda: network.connect_ethernet(d), "Connecting Ethernet..."
+                    ),
+                )
+                eth_row.append(btn)
+
+        if not self._local_ifaces:
+            lbl = Gtk.Label(label="No active local IP address", xalign=0.0)
+            lbl.add_css_class("dim-label")
+            self.eth_ip_box.append(lbl)
+        else:
+            for iface in self._local_ifaces:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                self.eth_ip_box.append(row)
+                ip_part = ", ".join(iface.ipv4_cidrs) if iface.ipv4_cidrs else (
+                    iface.ipv6_addrs[0] if iface.ipv6_addrs else "no IP"
+                )
+                gw_part = f" · GW {iface.gateway}" if iface.gateway else ""
+                lbl = Gtk.Label(label=f"{iface.ifname} · {ip_part}{gw_part}", xalign=0.0)
+                lbl.set_hexpand(True)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                lbl.add_css_class("ok-label" if iface.ipv4_cidrs else "dim-label")
+                row.append(lbl)
+
+                copy_val = iface.primary_ipv4 or (
+                    iface.ipv6_addrs[0].split("/", 1)[0] if iface.ipv6_addrs else ""
+                )
+                if copy_val:
+                    cp = Gtk.Button(label="Copy IP")
+                    cp.add_css_class("action-btn")
+                    cp.connect("clicked", lambda _b, v=copy_val: _copy_text(v, self.set_status))
+                    row.append(cp)
+
+    def _on_wifi_switch(self, _sw: Gtk.Switch, state: bool) -> bool:
+        self._run_net_action(
+            lambda: network.set_wifi_enabled(state),
+            f"Turning Wi-Fi {'on' if state else 'off'}...",
+        )
+        return False
+
+    # --- Collapsible LAN Discovery Panel ---
+
+    def _on_toggle_lan_panel(self, _btn: Gtk.Button) -> None:
+        self._lan_expanded = not self._lan_expanded
+        self._render_eth_and_ips()
+        self._render_lan_panel()
+        if self._lan_expanded and not self._lan_hosts and not self._lan_scanning:
+            self._on_scan_lan()
+
+    def _on_scan_lan(self) -> None:
+        self._lan_scanning = True
+        self._lan_expanded = True
+        self._render_lan_panel()
+
+        def _work():
+            return lan.scan_lan_hosts()
+
+        def _done(res) -> None:
+            hosts, cidrs, err = res
+            self._lan_scanning = False
+            self._lan_hosts = hosts
+            self._render_lan_panel()
+            if err and not hosts:
+                self.set_status(f"LAN scan error: {err}")
+            else:
+                self.set_status(f"LAN scan: {len(hosts)} host(s) on {', '.join(cidrs)}")
+
+        self._run_bg(_work, _done, "Scanning LAN hosts with nmap...")
+
+    def _render_lan_panel(self) -> None:
+        self.lan_card_wrap.set_visible(self._lan_expanded)
+        _clear_children(self.lan_card_wrap)
+        if not self._lan_expanded:
+            return
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.add_css_class("section-card")
+        self.lan_card_wrap.append(card)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        card.append(hdr)
+
+        subnets = ", ".join(s for _, s in lan.get_scannable_subnets(self._local_ifaces)) or "none"
+        title = Gtk.Label(
+            label=f"󰍉  LAN Hosts ({subnets})",
+            xalign=0.0,
+        )
+        title.add_css_class("section-title")
+        title.set_hexpand(True)
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        hdr.append(title)
+
+        scan_btn = Gtk.Button(label="Scanning..." if self._lan_scanning else "󰑓 Scan LAN")
+        scan_btn.add_css_class("action-btn")
+        scan_btn.set_sensitive(not self._lan_scanning)
+        scan_btn.connect("clicked", lambda _b: self._on_scan_lan())
+        hdr.append(scan_btn)
+
+        hide_btn = Gtk.Button(label="✕")
+        hide_btn.add_css_class("danger-btn")
+        hide_btn.connect("clicked", self._on_toggle_lan_panel)
+        hdr.append(hide_btn)
+
+        if not self._lan_hosts:
+            lbl = Gtk.Label(
+                label="Scanning local subnet..." if self._lan_scanning else "No LAN hosts scanned yet",
+                xalign=0.0,
+            )
+            lbl.add_css_class("dim-label")
+            card.append(lbl)
+            return
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_max_content_height(180)
+        sc.set_propagate_natural_height(True)
+        card.append(sc)
+
+        lb = Gtk.ListBox()
+        lb.set_selection_mode(Gtk.SelectionMode.NONE)
+        lb.add_css_class("item-list")
+        sc.set_child(lb)
+
+        for host in self._lan_hosts:
+            row_w = Gtk.ListBoxRow()
+            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row_w.set_child(hbox)
+
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            vbox.set_hexpand(True)
+            role = " [THIS DEVICE]" if host.is_self else (" [GATEWAY]" if host.is_gateway else "")
+            hn = f" · {host.hostname}" if host.hostname else ""
+            top = Gtk.Label(label=f"{host.ip}{hn}{role}", xalign=0.0)
+            top.set_ellipsize(Pango.EllipsizeMode.END)
+            if host.is_self or host.is_gateway:
+                top.add_css_class("ok-label" if host.is_self else "accent-label")
+            vbox.append(top)
+
+            parts = [p for p in (host.mac, host.vendor, f"{host.latency_ms}ms" if host.latency_ms is not None else "", host.iface) if p]
+            sub = Gtk.Label(label=" · ".join(parts) or host.state, xalign=0.0)
+            sub.add_css_class("dim-label")
+            sub.set_ellipsize(Pango.EllipsizeMode.END)
+            vbox.append(sub)
+            hbox.append(vbox)
+
+            cp = Gtk.Button(label="Copy")
+            cp.add_css_class("action-btn")
+            cp.set_valign(Gtk.Align.CENTER)
+            cp.connect("clicked", lambda _b, ip=host.ip: _copy_text(ip, self.set_status))
+            hbox.append(cp)
+
+            lb.append(row_w)
+
+    # --- Collapsible Hotspot Panel ---
+
+    def _on_toggle_hotspot_panel(self, _btn: Gtk.Button) -> None:
+        self._hotspot_expanded = not self._hotspot_expanded
+        self._render_eth_and_ips()
+        self._render_hotspot_panel()
+
+    def _render_hotspot_panel(self) -> None:
+        show = self._hotspot_expanded or self._net_status.hotspot_active
+        self.hs_card_wrap.set_visible(show)
+        _clear_children(self.hs_card_wrap)
+        if not show:
+            return
+
+        st = self._net_status
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.add_css_class("section-card")
+        self.hs_card_wrap.append(card)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        card.append(hdr)
+
+        title = Gtk.Label(
+            label=f"󱜠  Hotspot ({'Active' if st.hotspot_active else 'Off'})",
+            xalign=0.0,
+        )
+        title.add_css_class("section-title")
+        title.set_hexpand(True)
+        hdr.append(title)
+
+        if not st.hotspot_active:
+            hide = Gtk.Button(label="✕")
+            hide.add_css_class("danger-btn")
+            hide.connect("clicked", self._on_toggle_hotspot_panel)
+            hdr.append(hide)
+
+        if st.hotspot_active:
+            info = Gtk.Label(
+                label=f"SSID: {st.hotspot_ssid}  ·  IP: {st.hotspot_ip or 'pending'}  ·  Key: {st.hotspot_password or '(hidden)'}",
+                xalign=0.0,
+            )
+            info.add_css_class("ok-label")
+            info.set_wrap(True)
+            card.append(info)
+
+            if self._hotspot_qr_path is None and st.hotspot_ssid and st.hotspot_password:
+                self._hotspot_qr_path = network.generate_hotspot_qr_png(
+                    st.hotspot_ssid, st.hotspot_password
+                )
+
+            if self._hotspot_qr_path and self._hotspot_qr_path.is_file():
+                qr_wrap = Gtk.Box()
+                qr_wrap.add_css_class("qr-frame")
+                qr_wrap.set_halign(Gtk.Align.START)
+                pic = Gtk.Picture.new_for_filename(str(self._hotspot_qr_path))
+                pic.set_size_request(130, 130)
+                pic.set_can_shrink(False)
+                qr_wrap.append(pic)
+                card.append(qr_wrap)
+
+            btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            card.append(btns)
+            if st.hotspot_password:
+                cp_pw = Gtk.Button(label="Copy Key")
+                cp_pw.add_css_class("action-btn")
+                cp_pw.connect("clicked", lambda _b, p=st.hotspot_password: _copy_text(p, self.set_status))
+                btns.append(cp_pw)
+            if st.hotspot_ip:
+                cp_ip = Gtk.Button(label="Copy IP")
+                cp_ip.add_css_class("action-btn")
+                cp_ip.connect("clicked", lambda _b, ip=st.hotspot_ip.split("/", 1)[0]: _copy_text(ip, self.set_status))
+                btns.append(cp_ip)
+            stop_btn = Gtk.Button(label="Stop Hotspot")
+            stop_btn.add_css_class("danger-btn")
+            stop_btn.connect(
+                "clicked",
+                lambda _b, ref=st.hotspot_uuid or st.hotspot_conn_name: self._on_stop_hotspot(ref),
+            )
+            btns.append(stop_btn)
+            return
+
+        note = Gtk.Label(
+            label="Starting AP mode disconnects client Wi-Fi on single-radio cards.",
+            xalign=0.0,
+        )
+        note.add_css_class("dim-label")
+        note.set_wrap(True)
+        card.append(note)
+
+        ssid_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        card.append(ssid_row)
+        ssid_lbl = Gtk.Label(label="SSID:", xalign=0.0)
+        ssid_lbl.set_size_request(70, -1)
+        ssid_entry = Gtk.Entry()
+        ssid_entry.set_hexpand(True)
+        ssid_entry.set_text(f"{socket.gethostname()}-Hotspot")
+        ssid_row.append(ssid_lbl)
+        ssid_row.append(ssid_entry)
+
+        pw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        card.append(pw_row)
+        pw_lbl = Gtk.Label(label="Key:", xalign=0.0)
+        pw_lbl.set_size_request(70, -1)
+        pw_entry = Gtk.Entry()
+        pw_entry.set_hexpand(True)
+        pw_entry.set_visibility(False)
+        pw_entry.set_text(network.default_hotspot_password())
+        eye = Gtk.Button(label="󰈈")
+        eye.add_css_class("action-btn")
+        eye.connect("clicked", lambda _b, e=pw_entry: e.set_visibility(not e.get_visibility()))
+        pw_row.append(pw_lbl)
+        pw_row.append(pw_entry)
+        pw_row.append(eye)
+
+        ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        card.append(ctrl_row)
+
+        b24 = Gtk.Button(label="2.4 GHz")
+        b24.add_css_class("action-btn")
+        b5 = Gtk.Button(label="5 GHz")
+        b5.add_css_class("action-btn")
+        if self._hotspot_band == "bg":
+            b24.add_css_class("active-toggle")
+        else:
+            b5.add_css_class("active-toggle")
+        b24.connect("clicked", lambda _b: self._set_hotspot_band("bg"))
+        b5.connect("clicked", lambda _b: self._set_hotspot_band("a"))
+        ctrl_row.append(b24)
+        ctrl_row.append(b5)
+
+        sp = Gtk.Box()
+        sp.set_hexpand(True)
+        ctrl_row.append(sp)
+
+        start_btn = Gtk.Button(label="Start Hotspot")
+        start_btn.add_css_class("action-btn")
+        start_btn.set_sensitive(bool(st.wifi_device))
+        start_btn.connect(
+            "clicked",
+            lambda _b: self._on_start_hotspot(
+                st.wifi_device,
+                ssid_entry.get_text(),
+                pw_entry.get_text(),
+                self._hotspot_band,
+            ),
+        )
+        ctrl_row.append(start_btn)
+
+    def _set_hotspot_band(self, band: str) -> None:
+        self._hotspot_band = band
+        self._render_hotspot_panel()
+
+    def _on_start_hotspot(self, ifname: str, ssid: str, password: str, band: str) -> None:
+        def _work():
+            ok, msg = network.start_hotspot(ifname, ssid, password, band)
+            if ok:
+                self._hotspot_qr_path = network.generate_hotspot_qr_png(ssid.strip(), password)
+            return ok, msg
+
+        def _done(res) -> None:
+            ok, msg = res
+            self.set_status(msg if ok else f"Error: {msg}")
+            self.refresh_network(rescan=False)
+
+        self._run_bg(_work, _done, f"Starting Hotspot '{ssid.strip()}'...")
+
+    def _on_stop_hotspot(self, ref: str) -> None:
+        self._hotspot_qr_path = None
+        self._hotspot_expanded = False
+        self._run_net_action(lambda: network.stop_hotspot(ref), "Stopping Hotspot...")
+
+    # --- Wi-Fi List & Expandable Options ---
+
+    def _render_wifi_list(self) -> None:
+        _clear_children(self.wifi_list_box)
+        if not self._net_status.wifi_enabled:
+            r = Gtk.ListBoxRow()
+            lbl = Gtk.Label(label="Wi-Fi is turned off", xalign=0.0)
+            lbl.add_css_class("dim-label")
+            r.set_child(lbl)
+            self.wifi_list_box.append(r)
+            self.set_status("Wi-Fi disabled")
+            return
+
+        if not self._wifi_list:
+            r = Gtk.ListBoxRow()
+            lbl = Gtk.Label(label="No networks cached — click Scan", xalign=0.0)
+            lbl.add_css_class("dim-label")
+            r.set_child(lbl)
+            self.wifi_list_box.append(r)
+            self.set_status("Ready")
+            return
+
+        for net in self._wifi_list:
+            is_expanded = self._expanded_ssid == net.ssid
+            row_w = Gtk.ListBoxRow()
+            if net.in_use:
+                row_w.add_css_class("active-row")
+
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            row_w.set_child(outer)
+
+            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            outer.append(hbox)
+
+            # Clickable left+middle summary box toggles drawer
+            click_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            click_wrap.set_hexpand(True)
+            gesture = Gtk.GestureClick()
+            gesture.connect("released", lambda _g, _n, _x, _y, n=net: self._toggle_wifi_drawer(n))
+            click_wrap.add_controller(gesture)
+            hbox.append(click_wrap)
+
+            icon = Gtk.Label(label=_wifi_icon(net.signal, net.in_use))
+            icon.add_css_class("ok-label" if net.in_use else "accent-label")
+            click_wrap.append(icon)
+
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            vbox.set_hexpand(True)
+            title_lbl = Gtk.Label(label=net.ssid, xalign=0.0)
+            title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            vbox.append(title_lbl)
+
+            lock = "Open" if net.security in ("Open", "--") else f"󰌾 {net.security}"
+            bits = [f"{net.signal}%", lock]
+            if net.freq:
+                bits.append(net.freq)
+            if net.in_use:
+                bits.append("Connected")
+            elif net.saved_uuid:
+                bits.append("Saved")
+            sub = Gtk.Label(label=" · ".join(bits), xalign=0.0)
+            sub.set_ellipsize(Pango.EllipsizeMode.END)
+            sub.add_css_class("ok-label" if net.in_use else "dim-label")
+            vbox.append(sub)
+            click_wrap.append(vbox)
+
+            # Inline primary buttons (same quick ergonomics as original UI)
+            if net.in_use:
+                disc = Gtk.Button(label="Disconnect")
+                disc.add_css_class("danger-btn")
+                disc.set_valign(Gtk.Align.CENTER)
+                disc.connect(
+                    "clicked",
+                    lambda _b, dev=self._net_status.wifi_device: self._run_net_action(
+                        lambda: network.disconnect_device(dev), "Disconnecting Wi-Fi..."
+                    ),
+                )
+                hbox.append(disc)
+            else:
+                conn = Gtk.Button(label="Connect")
+                conn.add_css_class("action-btn")
+                conn.set_valign(Gtk.Align.CENTER)
+                conn.connect("clicked", lambda _b, n=net: self._on_wifi_quick_connect(n))
+                hbox.append(conn)
+
+            if net.saved_uuid:
+                fgt = Gtk.Button(label="󰆴")
+                fgt.set_tooltip_text(f"Forget {net.ssid}")
+                fgt.add_css_class("danger-btn")
+                fgt.set_valign(Gtk.Align.CENTER)
+                fgt.connect(
+                    "clicked",
+                    lambda _b, s=net.ssid, ref=net.saved_uuid: self._on_forget_wifi(s, ref, True),
+                )
+                hbox.append(fgt)
+
+            opt_btn = Gtk.Button(label="▾" if is_expanded else "▸")
+            opt_btn.set_tooltip_text("More Wi-Fi options")
+            opt_btn.add_css_class("action-btn")
+            opt_btn.set_valign(Gtk.Align.CENTER)
+            opt_btn.connect("clicked", lambda _b, n=net: self._toggle_wifi_drawer(n))
+            hbox.append(opt_btn)
+
+            if is_expanded:
+                outer.append(self._build_wifi_drawer(net))
+
+            self.wifi_list_box.append(row_w)
+
+        self.set_status(f"Showing {len(self._wifi_list)} Wi-Fi network(s)")
+
+    def _on_wifi_quick_connect(self, net: network.WifiNetwork) -> None:
+        if net.saved_uuid or net.security in ("Open", "--"):
+            self._run_net_action(
+                lambda: network.connect_wifi(net.ssid),
+                f"Connecting to {net.ssid}...",
+            )
+        else:
+            self._expanded_ssid = net.ssid
+            self._focus_pw_ssid = net.ssid
+            self._render_wifi_list()
+
+    def _toggle_wifi_drawer(self, net: network.WifiNetwork) -> None:
+        if self._expanded_ssid == net.ssid:
+            self._expanded_ssid = None
+            self._focus_pw_ssid = None
+            self._render_wifi_list()
+            return
+        self._expanded_ssid = net.ssid
+        self._render_wifi_list()
+
+        def _work():
+            return network.get_wifi_details(
+                net.ssid,
+                self._net_status.wifi_device if net.in_use else "",
+                net.saved_uuid,
+            )
+
+        def _done(details) -> None:
+            self._wifi_details_cache[net.ssid] = details
+            if self._expanded_ssid == net.ssid:
+                self._render_wifi_list()
+
+        self._run_bg(_work, _done)
+
+    def _build_wifi_drawer(self, net: network.WifiNetwork) -> Gtk.Box:
+        drawer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        drawer.add_css_class("drawer-box")
+        details = self._wifi_details_cache.get(net.ssid)
+
+        spec_lines = [f"BSSID: {net.bssid or 'unknown'} · Ch {net.chan or '?'} · {net.rate or '-'}"]
+        if details and net.in_use and details.ip4:
+            spec_lines.append(f"IP: {details.ip4} · GW: {details.gateway or '-'} · DNS: {details.dns or '-'}")
+        info_lbl = Gtk.Label(label="\n".join(spec_lines), xalign=0.0)
+        info_lbl.add_css_class("dim-label")
+        info_lbl.set_wrap(True)
+        drawer.append(info_lbl)
+
+        is_saved = bool(net.saved_uuid or (details and details.uuid))
+        conn_ref = (details.uuid if details and details.uuid else net.saved_uuid) or net.ssid
+        is_uuid = bool((details and details.uuid) or net.saved_uuid)
+
+        if not net.in_use and not is_saved and net.security not in ("Open", "--"):
+            pw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            drawer.append(pw_row)
+            pw_entry = Gtk.Entry()
+            pw_entry.set_hexpand(True)
+            pw_entry.set_visibility(False)
+            pw_entry.set_placeholder_text(f"Password for {net.ssid}...")
+            eye = Gtk.Button(label="󰈈")
+            eye.add_css_class("action-btn")
+            eye.connect("clicked", lambda _b, e=pw_entry: e.set_visibility(not e.get_visibility()))
+            conn_btn = Gtk.Button(label="Connect")
+            conn_btn.add_css_class("action-btn")
+            conn_btn.connect(
+                "clicked",
+                lambda _b, s=net.ssid, e=pw_entry: self._run_net_action(
+                    lambda: network.connect_wifi(s, e.get_text()),
+                    f"Connecting to {s}...",
+                ),
+            )
+            pw_entry.connect(
+                "activate",
+                lambda e, s=net.ssid: self._run_net_action(
+                    lambda: network.connect_wifi(s, e.get_text()),
+                    f"Connecting to {s}...",
+                ),
+            )
+            pw_row.append(pw_entry)
+            pw_row.append(eye)
+            pw_row.append(conn_btn)
+            if self._focus_pw_ssid == net.ssid:
+                self._focus_pw_ssid = None
+                GLib.idle_add(lambda: (pw_entry.grab_focus(), False)[1])
+            return drawer
+
+        if is_saved:
+            row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            drawer.append(row1)
+
+            auto_val = details.autoconnect if details is not None else net.autoconnect
+            auto_on = bool(auto_val)
+            auto_btn = Gtk.Button(label=f"Auto: {'ON' if auto_on else 'OFF'}")
+            auto_btn.add_css_class("action-btn")
+            if auto_on:
+                auto_btn.add_css_class("active-toggle")
+            auto_btn.connect(
+                "clicked",
+                lambda _b, s=net.ssid, ref=conn_ref, u=is_uuid, nxt=not auto_on: self._on_wifi_autoconnect(
+                    s, ref, u, nxt
+                ),
+            )
+            row1.append(auto_btn)
+
+            metered_cur = details.metered if details else "unknown"
+            met_cycle = {"unknown": "yes", "yes": "no", "no": "unknown"}
+            met_nxt = met_cycle.get(metered_cur, "yes")
+            met_lbl = {"unknown": "Metered: Auto", "yes": "Metered: Yes", "no": "Metered: No"}.get(
+                metered_cur, "Metered"
+            )
+            met_btn = Gtk.Button(label=met_lbl)
+            met_btn.add_css_class("action-btn")
+            if metered_cur == "yes":
+                met_btn.add_css_class("active-toggle")
+            met_btn.connect(
+                "clicked",
+                lambda _b, s=net.ssid, ref=conn_ref, u=is_uuid, nxt=met_nxt: self._on_wifi_metered(
+                    s, ref, u, nxt
+                ),
+            )
+            row1.append(met_btn)
+
+            edit_btn = Gtk.Button(label="Edit Profile")
+            edit_btn.add_css_class("action-btn")
+            edit_btn.connect(
+                "clicked",
+                lambda _b, uuid=conn_ref if is_uuid else None: self.set_status(
+                    network.open_connection_editor(uuid)[1]
+                ),
+            )
+            row1.append(edit_btn)
+
+            if details and details.psk:
+                row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                drawer.append(row2)
+                shown = net.ssid in self._revealed_psk_ssids
+                pw_btn = Gtk.Button(label=f"Key: {details.psk}" if shown else "Show Password")
+                pw_btn.add_css_class("action-btn")
+                pw_btn.connect("clicked", lambda _b, s=net.ssid: self._toggle_psk_reveal(s))
+                row2.append(pw_btn)
+                if shown:
+                    cp_psk = Gtk.Button(label="Copy Key")
+                    cp_psk.add_css_class("action-btn")
+                    cp_psk.connect("clicked", lambda _b, p=details.psk: _copy_text(p, self.set_status))
+                    row2.append(cp_psk)
+
+        return drawer
+
+    def _toggle_psk_reveal(self, ssid: str) -> None:
+        if ssid in self._revealed_psk_ssids:
+            self._revealed_psk_ssids.remove(ssid)
+        else:
+            self._revealed_psk_ssids.add(ssid)
+        self._render_wifi_list()
+
+    def _on_wifi_autoconnect(self, ssid: str, ref: str, is_uuid: bool, enabled: bool) -> None:
+        self._wifi_details_cache.pop(ssid, None)
+        self._run_net_action(
+            lambda: network.set_autoconnect(ref, enabled, is_uuid=is_uuid),
+            f"Updating auto-connect for {ssid}...",
+            invalidate_ssid=ssid,
+        )
+
+    def _on_wifi_metered(self, ssid: str, ref: str, is_uuid: bool, val: str) -> None:
+        self._wifi_details_cache.pop(ssid, None)
+        self._run_net_action(
+            lambda: network.set_metered(ref, val, is_uuid=is_uuid),
+            f"Updating metered state for {ssid}...",
+            invalidate_ssid=ssid,
+        )
+
+    def _on_forget_wifi(self, ssid: str, ref: str, is_uuid: bool) -> None:
+        self._wifi_details_cache.pop(ssid, None)
+        if self._expanded_ssid == ssid:
+            self._expanded_ssid = None
+        self._run_net_action(
+            lambda: network.forget_connection(ref, is_uuid=is_uuid),
+            f"Forgetting {ssid}...",
+        )
+
+    def _run_net_action(
+        self,
+        fn: Callable[[], tuple[bool, str]],
+        pending_msg: str,
+        invalidate_ssid: str | None = None,
+    ) -> None:
+        def _done(res) -> None:
+            ok, msg = res
+            self.set_status(msg if ok else f"Error: {msg}")
+            if invalidate_ssid:
+                self._wifi_details_cache.pop(invalidate_ssid, None)
+            self.refresh_network(rescan=False)
+            if invalidate_ssid and self._expanded_ssid == invalidate_ssid:
+                def _work():
+                    return network.get_wifi_details(
+                        invalidate_ssid,
+                        self._net_status.wifi_device,
+                        "",
+                    )
+
+                def _refetch(details) -> None:
+                    self._wifi_details_cache[invalidate_ssid] = details
+                    if self._expanded_ssid == invalidate_ssid:
+                        self._render_wifi_list()
+
+                self._run_bg(_work, _refetch)
+
+        self._run_bg(fn, _done, pending_msg)
+
+    # =========================================================================
+    # BLUETOOTH TAB RENDERING & ACTIONS
+    # =========================================================================
+
+    def refresh_bluetooth(self) -> None:
+        def _work():
+            return bluetooth.get_bluetooth_state(self._bt_seen_rssi)
+
+        def _done(res) -> None:
+            adapter, devices = res
+            self._bt_adapter = adapter
+            self._bt_devices = devices
+            self._render_bt_controls()
+            self._render_bt_devices()
+
+        self._run_bg(_work, _done)
+
+    def _render_bt_controls(self) -> None:
+        ad = self._bt_adapter
+        self.bt_scan_btn.set_sensitive(ad.powered)
+        if ad.discovering:
+            self.bt_scan_btn.set_label("󰓛 Stop")
+            self.bt_scan_btn.add_css_class("active-toggle")
+        else:
+            self.bt_scan_btn.set_label("󰂰 Scan")
+            self.bt_scan_btn.remove_css_class("active-toggle")
+
+        self.bt_switch.handler_block(self._bt_switch_sig)
+        self.bt_switch.set_active(ad.powered)
+        self.bt_switch.set_state(ad.powered)
+        self.bt_switch.handler_unblock(self._bt_switch_sig)
+
+    def _on_bt_power_switch(self, _sw: Gtk.Switch, state: bool) -> bool:
+        if not state:
+            self._stop_bt_scan_timer()
+            self._bt_seen_rssi.clear()
+        self._run_bt_action(
+            lambda: bluetooth.set_power(state, self._bt_adapter.path),
+            f"Turning Bluetooth {'on' if state else 'off'}...",
+        )
+        return False
+
+    def _on_bt_scan_toggle(self, _btn: Gtk.Button) -> None:
+        if self._bt_adapter.discovering:
+            self._stop_bt_scan_timer()
+            self._bt_we_started_scan = False
+            self._run_bt_action(
+                lambda: bluetooth.stop_discovery(self._bt_adapter.path),
+                "Stopping Bluetooth scan...",
+            )
+            return
+
+        self._bt_we_started_scan = True
+
+        def _work():
+            return bluetooth.start_discovery(self._bt_adapter.path)
+
+        def _done(res) -> None:
+            ok, msg = res
+            self.set_status(msg if ok else f"Error: {msg}")
+            if ok:
+                self._start_bt_scan_timer()
+            self.refresh_bluetooth()
+
+        self._run_bg(_work, _done, "Scanning Bluetooth...")
+
+    def _stop_bt_scan_timer(self) -> None:
+        if self._bt_scan_timer_id:
+            GLib.source_remove(self._bt_scan_timer_id)
+            self._bt_scan_timer_id = 0
+
+    def _start_bt_scan_timer(self) -> None:
+        self._stop_bt_scan_timer()
+        ticks = {"count": 0}
+
+        def _tick() -> bool:
+            ticks["count"] += 1
+            self.refresh_bluetooth()
+            if ticks["count"] >= 7:
+                self._bt_scan_timer_id = 0
+                if self._bt_we_started_scan:
+                    self._bt_we_started_scan = False
+                    self._run_bt_action(
+                        lambda: bluetooth.stop_discovery(self._bt_adapter.path),
+                        "Bluetooth scan finished",
+                    )
+                return False
+            return True
+
+        self._bt_scan_timer_id = GLib.timeout_add_seconds(2, _tick)
+
+    def _render_bt_devices(self) -> None:
+        _clear_children(self.bt_list_box)
+        if not self._bt_adapter.powered:
+            r = Gtk.ListBoxRow()
+            lbl = Gtk.Label(label="Bluetooth is turned off", xalign=0.0)
+            lbl.add_css_class("dim-label")
+            r.set_child(lbl)
+            self.bt_list_box.append(r)
+            self.set_status("Bluetooth disabled")
+            return
+
+        if not self._bt_devices:
+            r = Gtk.ListBoxRow()
+            lbl = Gtk.Label(label="No devices found — click Scan", xalign=0.0)
+            lbl.add_css_class("dim-label")
+            r.set_child(lbl)
+            self.bt_list_box.append(r)
+            self.set_status("No Bluetooth devices")
+            return
+
+        for dev in self._bt_devices:
+            is_expanded = self._expanded_bt_mac == dev.mac
+            row_w = Gtk.ListBoxRow()
+            if dev.connected:
+                row_w.add_css_class("active-row")
+
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            row_w.set_child(outer)
+
+            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            outer.append(hbox)
+
+            click_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            click_wrap.set_hexpand(True)
+            gesture = Gtk.GestureClick()
+            gesture.connect("released", lambda _g, _n, _x, _y, mac=dev.mac: self._toggle_bt_drawer(mac))
+            click_wrap.add_controller(gesture)
+            hbox.append(click_wrap)
+
+            ic = Gtk.Label(label=_bt_icon(dev.icon))
+            ic.add_css_class("ok-label" if dev.connected else "accent-label")
+            click_wrap.append(ic)
+
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            vbox.set_hexpand(True)
+            name_lbl = Gtk.Label(label=dev.name, xalign=0.0)
+            name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            vbox.append(name_lbl)
+
+            meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            vbox.append(meta_row)
+
+            # Highlight MAC when available / seen during scanning
+            mac_text = f"{dev.mac} ({dev.rssi} dBm)" if (dev.in_range and dev.rssi is not None) else dev.mac
+            mac_lbl = Gtk.Label(label=mac_text, xalign=0.0)
+            if dev.in_range:
+                mac_lbl.add_css_class("mac-in-range")
+            else:
+                mac_lbl.add_css_class("dim-label")
+            meta_row.append(mac_lbl)
+
+            bits: list[str] = []
+            if dev.connected:
+                bits.append("Connected")
+            elif dev.paired:
+                bits.append("Paired")
+            if dev.trusted:
+                bits.append("Trusted")
+            if dev.blocked:
+                bits.append("Blocked")
+            if dev.battery is not None:
+                bits.append(f"󰁹 {dev.battery}%")
+            if bits:
+                st_lbl = Gtk.Label(label=" · ".join(bits), xalign=0.0)
+                st_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                st_lbl.add_css_class("ok-label" if dev.connected else "dim-label")
+                meta_row.append(st_lbl)
+
+            click_wrap.append(vbox)
+
+            # Direct 1-click inline actions matching original UI
+            if dev.connected:
+                btn = Gtk.Button(label="Disconnect")
+                btn.add_css_class("danger-btn")
+                btn.set_valign(Gtk.Align.CENTER)
+                btn.connect(
+                    "clicked",
+                    lambda _b, d=dev: self._run_bt_action(
+                        lambda: bluetooth.disconnect_device(d), f"Disconnecting {d.name}..."
+                    ),
+                )
+                hbox.append(btn)
+            elif dev.paired:
+                btn = Gtk.Button(label="Connect")
+                btn.add_css_class("action-btn")
+                btn.set_valign(Gtk.Align.CENTER)
+                btn.connect(
+                    "clicked",
+                    lambda _b, d=dev: self._run_bt_action(
+                        lambda: bluetooth.connect_device(d), f"Connecting to {d.name}..."
+                    ),
+                )
+                hbox.append(btn)
+            else:
+                btn = Gtk.Button(label="Pair")
+                btn.add_css_class("action-btn")
+                btn.set_valign(Gtk.Align.CENTER)
+                btn.connect(
+                    "clicked",
+                    lambda _b, d=dev: self._run_bt_action(
+                        lambda: bluetooth.pair_device(d), f"Pairing {d.name}..."
+                    ),
+                )
+                hbox.append(btn)
+
+            if dev.paired:
+                rem = Gtk.Button(label="󰆴")
+                rem.set_tooltip_text(f"Remove {dev.name}")
+                rem.add_css_class("danger-btn")
+                rem.set_valign(Gtk.Align.CENTER)
+                rem.connect(
+                    "clicked",
+                    lambda _b, d=dev: self._run_bt_action(
+                        lambda: bluetooth.remove_device(d), f"Removing {d.name}..."
+                    ),
+                )
+                hbox.append(rem)
+
+            opt_btn = Gtk.Button(label="▾" if is_expanded else "▸")
+            opt_btn.set_tooltip_text("More Bluetooth options")
+            opt_btn.add_css_class("action-btn")
+            opt_btn.set_valign(Gtk.Align.CENTER)
+            opt_btn.connect("clicked", lambda _b, mac=dev.mac: self._toggle_bt_drawer(mac))
+            hbox.append(opt_btn)
+
+            if is_expanded:
+                outer.append(self._build_bt_drawer(dev))
+
+            self.bt_list_box.append(row_w)
+
+        if not self._bt_adapter.discovering:
+            self.set_status(f"Found {len(self._bt_devices)} Bluetooth device(s)")
+
+    def _toggle_bt_drawer(self, mac: str) -> None:
+        self._expanded_bt_mac = None if self._expanded_bt_mac == mac else mac
+        self._render_bt_devices()
+
+    def _build_bt_drawer(self, dev: bluetooth.BluetoothDevice) -> Gtk.Box:
+        drawer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        drawer.add_css_class("drawer-box")
+
+        meta_parts = [f"Type: {dev.icon or 'generic'}", f"MAC: {dev.mac}"]
+        if dev.rssi is not None:
+            meta_parts.append(f"RSSI: {dev.rssi} dBm")
+        info = Gtk.Label(label=" · ".join(meta_parts), xalign=0.0)
+        info.add_css_class("dim-label")
+        drawer.append(info)
+
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        drawer.append(actions)
+
+        if dev.paired and not dev.connected:
+            pair_btn = Gtk.Button(label="Unpair")
+            pair_btn.add_css_class("danger-btn")
+            pair_btn.connect(
+                "clicked",
+                lambda _b, d=dev: self._run_bt_action(
+                    lambda: bluetooth.remove_device(d), f"Unpairing {d.name}..."
+                ),
+            )
+            actions.append(pair_btn)
+        elif not dev.paired:
+            conn_btn = Gtk.Button(label="Connect")
+            conn_btn.add_css_class("action-btn")
+            conn_btn.connect(
+                "clicked",
+                lambda _b, d=dev: self._run_bt_action(
+                    lambda: bluetooth.connect_device(d), f"Connecting to {d.name}..."
+                ),
+            )
+            actions.append(conn_btn)
+
+        trust_btn = Gtk.Button(label="Untrust" if dev.trusted else "Trust")
+        trust_btn.add_css_class("action-btn")
+        if dev.trusted:
+            trust_btn.add_css_class("active-toggle")
+        trust_btn.connect(
+            "clicked",
+            lambda _b, d=dev: self._run_bt_action(
+                lambda: bluetooth.set_trusted(d, not d.trusted),
+                f"{'Untrusting' if d.trusted else 'Trusting'} {d.name}...",
+            ),
+        )
+        actions.append(trust_btn)
+
+        block_btn = Gtk.Button(label="Unblock" if dev.blocked else "Block")
+        block_btn.add_css_class("danger-btn" if not dev.blocked else "action-btn")
+        if dev.blocked:
+            block_btn.add_css_class("active-toggle")
+        block_btn.connect(
+            "clicked",
+            lambda _b, d=dev: self._run_bt_action(
+                lambda: bluetooth.set_blocked(d, not d.blocked),
+                f"{'Unblocking' if d.blocked else 'Blocking'} {d.name}...",
+            ),
+        )
+        actions.append(block_btn)
+
+        cp_btn = Gtk.Button(label="Copy MAC")
+        cp_btn.add_css_class("action-btn")
+        cp_btn.connect("clicked", lambda _b, mac=dev.mac: _copy_text(mac, self.set_status))
+        actions.append(cp_btn)
+
+        return drawer
+
+    def _run_bt_action(self, fn: Callable[[], tuple[bool, str]], pending_msg: str) -> None:
+        def _done(res) -> None:
+            ok, msg = res
+            self.set_status(msg if ok else f"Error: {msg}")
+            self.refresh_bluetooth()
+
+        self._run_bg(fn, _done, pending_msg)
+
+
+class NetBtApp(Gtk.Application):
+    def __init__(self) -> None:
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self.window: NetBtWindow | None = None
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        args = command_line.get_arguments()[1:]
+        tab = "bluetooth" if ("--bluetooth" in args or "--bt" in args or "-b" in args) else "wifi"
+        if self.window is None:
+            self.window = NetBtWindow(self, initial_tab=tab)
+            self.window.present()
+        else:
+            if self.window.is_visible() and self.window.active_tab == tab:
+                self.quit()
+            else:
+                self.window.switch_tab(tab)
+                self.window.present()
+        return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    app = NetBtApp()
+    return app.run(argv if argv is not None else sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

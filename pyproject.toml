@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "net-bt-panel"
+version = "0.2.0"
+description = "Catppuccin-themed GTK4 Network, LAN Discovery, Hotspot, and Bluetooth utility for Niri"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = []
+
+[project.scripts]
+net-bt-panel = "net_bt_panel.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,15 @@
+# Python build & cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+src/dist/
+src/*.egg-info/
+
+# Arch Linux makepkg outputs
+/pkg/
+*.pkg.tar.zst
+*.pkg.tar.xz
+*.log
