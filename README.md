@@ -46,7 +46,15 @@ net-bt-panel --vertical         # Open in revertable single-column vertical layo
 NET_BT_LAYOUT=vertical net-bt-panel
 ```
 
-Re-running with the same active tab toggles/closes the panel; pressing `F5` refreshes everything cleanly, and pressing `Esc` collapses expanded drawers first and then closes the window.
+## Keyboard Controls
+
+- **`Ctrl + Tab` / `Ctrl + Shift + Tab`**: Switch between Network and Bluetooth tabs.
+- **`Tab` / `Shift + Tab` / Arrow Keys (`↑ ↓ ← →`)**: Move focus across controls and device rows (`Enter` / `Space` activates or expands row drawers).
+- **Hold `Alt`**: Displays prefix-free home-row jump badges (`sadfjklewcmpgh`, styled after `foot` terminal URL hints) directly above all visible controls; pressing a control's letter triggers it immediately. Releasing `Alt` (or `Esc`) clears badges.
+- **`F5`**: Refresh Network, Local IPs, Bluetooth devices, and PipeWire audio profiles.
+- **`Esc`**: Collapse open drawers/panels, or close the window.
+
+Re-running with the same active tab toggles/closes the panel cleanly.
 
 ## Repository Layout
 
@@ -64,6 +72,7 @@ net-bt-panel/
     ├── app.py          # GTK4 window, 50/50 horizontal & vertical layouts, drawers, QR
     ├── audio.py        # PipeWire/PulseAudio Bluetooth profile, sink & volume control
     ├── bluetooth.py    # BlueZ D-Bus + bluetoothctl actions
+    ├── hints.py        # Foot-style prefix-free Hold-Alt jump badges & viewport scan
     ├── lan.py          # Local interface IPs + nmap/ARP LAN discovery
     ├── network.py      # NetworkManager Wi-Fi, Hotspot, and qrencode QR generation
     ├── notify.py       # SwayNC notify-send helper with synchronous deduplication

@@ -15,7 +15,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
-from . import audio, bluetooth, lan, network, notify
+from . import audio, bluetooth, hints, lan, network, notify
 from .theme import ThemeWatcher, load_palette
 
 APP_ID = "org.laperex.netbtpanel"
@@ -27,6 +27,38 @@ def _clear_children(container: Gtk.Widget) -> None:
         nxt = child.get_next_sibling()
         container.remove(child)
         child = nxt
+
+
+def _make_row_focusable(widget: Gtk.Widget, on_activate: Callable[[], None]) -> None:
+    """Make a clickable row container keyboard-focusable and hint-activatable."""
+    widget.set_focusable(True)
+    widget.add_css_class("row-click-area")
+    setattr(widget, "_hint_target", True)
+    setattr(widget, "_hint_activate", on_activate)
+    ctrl = Gtk.EventControllerKey()
+
+    def _on_row_key(
+        _c: Gtk.EventControllerKey,
+        keyval: int,
+        _kc: int,
+        _st: Gdk.ModifierType,
+    ) -> bool:
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space):
+            on_activate()
+            return True
+        return False
+
+    ctrl.connect("key-pressed", _on_row_key)
+    widget.add_controller(ctrl)
+
+
+def _in_popover(widget: Gtk.Widget | None) -> bool:
+    cur = widget
+    while cur is not None:
+        if isinstance(cur, Gtk.Popover):
+            return True
+        cur = cur.get_parent()
+    return False
 
 
 def _wifi_icon(signal: int, connected: bool) -> str:
@@ -139,22 +171,42 @@ class NetBtWindow(Gtk.ApplicationWindow):
         self._bt_scan_timer_id = 0
         self._bt_we_started_scan = False
 
+        # Hold-Alt hint overlay state
+        self._alt_held = False
+        self._hints_active = False
+        self._hint_prefix = ""
+        self._hint_map: dict[str, Gtk.Widget] = {}
+        self._hint_badges: list[tuple[str, Gtk.Widget]] = []
+
         key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         key_ctrl.connect("key-pressed", self._on_key_pressed)
+        key_ctrl.connect("key-released", self._on_key_released)
         self.add_controller(key_ctrl)
+        self.connect("notify::is-active", self._on_window_active_changed)
 
         self._build_ui()
         self.switch_tab(self.active_tab)
         self.connect("close-request", self._on_close_request)
 
     def _build_ui(self) -> None:
+        self.root_overlay = Gtk.Overlay()
+        self.set_child(self.root_overlay)
+
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        self.set_child(root)
+        self.root_overlay.set_child(root)
+
+        self.hint_layer = Gtk.Fixed()
+        self.hint_layer.set_can_target(False)
+        self.hint_layer.set_can_focus(False)
+        self.hint_layer.set_visible(False)
+        self.root_overlay.add_overlay(self.hint_layer)
 
         # Header matching original UI
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         header.add_css_class("panel-header")
         root.append(header)
+        self.header_box = header
 
         self.wifi_tab_btn = Gtk.Button(label="󰤨  Network")
         self.wifi_tab_btn.add_css_class("tab-btn")
@@ -355,16 +407,153 @@ class NetBtWindow(Gtk.ApplicationWindow):
 
     # ---------- Shared Helpers ----------
 
-    def _on_key_pressed(
+    def _on_window_active_changed(self, _win: Gtk.Window, _pspec: object = None) -> None:
+        if not self.is_active():
+            self._alt_held = False
+            self._hide_hints()
+
+    def _show_hints(self) -> None:
+        self._hide_hints()
+        visible_page = self.stack.get_visible_child()
+        targets = hints.collect_visible_targets(
+            self.root_overlay,
+            [self.header_box, visible_page],
+        )
+        if not targets:
+            return
+        codes = hints.prefix_free_codes(len(targets))
+        for (widget, x, y), code in zip(targets, codes):
+            badge = Gtk.Label(label=code.upper())
+            badge.add_css_class("hint-badge")
+            badge.set_can_target(False)
+            badge.set_can_focus(False)
+            self.hint_layer.put(badge, max(2.0, x), max(2.0, y - 9.0))
+            self._hint_map[code] = widget
+            self._hint_badges.append((code, badge))
+        self._hints_active = True
+        self.hint_layer.set_visible(True)
+
+    def _hide_hints(self) -> None:
+        self._hints_active = False
+        self._hint_prefix = ""
+        self._hint_map.clear()
+        self._hint_badges.clear()
+        _clear_children(self.hint_layer)
+        self.hint_layer.set_visible(False)
+
+    def _update_hint_badge_styles(self) -> None:
+        pref = self._hint_prefix
+        for code, badge in self._hint_badges:
+            badge.remove_css_class("dim")
+            badge.remove_css_class("matched")
+            if pref and not code.startswith(pref):
+                badge.add_css_class("dim")
+            elif pref and code.startswith(pref):
+                badge.add_css_class("matched")
+
+    def _activate_hint_target(self, widget: Gtk.Widget) -> None:
+        custom_cb = getattr(widget, "_hint_activate", None)
+        if callable(custom_cb):
+            widget.grab_focus()
+            custom_cb()
+            if self._alt_held:
+                GLib.timeout_add(70, lambda: (self._show_hints() if self._alt_held else None, False)[1])
+            else:
+                self._hide_hints()
+            return
+
+        if isinstance(widget, Gtk.Entry):
+            self._hide_hints()
+            widget.grab_focus()
+            return
+
+        if isinstance(widget, Gtk.DropDown):
+            self._hide_hints()
+            widget.grab_focus()
+            widget.activate()
+            return
+
+        if isinstance(widget, Gtk.Switch):
+            widget.grab_focus()
+            widget.set_active(not widget.get_active())
+        elif isinstance(widget, Gtk.Button):
+            widget.grab_focus()
+            widget.emit("clicked")
+
+        if self._alt_held:
+            GLib.timeout_add(80, lambda: (self._show_hints() if self._alt_held else None, False)[1])
+        else:
+            self._hide_hints()
+
+    def _on_key_released(
         self,
         _ctrl: Gtk.EventControllerKey,
         keyval: int,
         _keycode: int,
         _state: Gdk.ModifierType,
+    ) -> None:
+        if keyval in (Gdk.KEY_Alt_L, Gdk.KEY_Alt_R):
+            self._alt_held = False
+            self._hide_hints()
+
+    def _on_key_pressed(
+        self,
+        _ctrl: Gtk.EventControllerKey,
+        keyval: int,
+        _keycode: int,
+        state: Gdk.ModifierType,
     ) -> bool:
+        ctrl_mod = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        alt_mod = bool(state & Gdk.ModifierType.ALT_MASK)
+        super_mod = bool(state & Gdk.ModifierType.SUPER_MASK)
+
+        # Ctrl+Tab / Ctrl+Shift+Tab switches between Network & Bluetooth tabs.
+        if ctrl_mod and keyval in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab):
+            self._hide_hints()
+            nxt = "bluetooth" if self.active_tab == "wifi" else "wifi"
+            self.switch_tab(nxt)
+            (self.bt_tab_btn if nxt == "bluetooth" else self.wifi_tab_btn).grab_focus()
+            return True
+
         if keyval == Gdk.KEY_F5:
+            self._hide_hints()
             self.refresh_all()
             return True
+
+        # Hold Alt while focused to show foot-style quick-jump badges over visible controls.
+        if keyval in (Gdk.KEY_Alt_L, Gdk.KEY_Alt_R):
+            if not (ctrl_mod or super_mod):
+                self._alt_held = True
+                if not self._hints_active:
+                    self._show_hints()
+                return True
+            return False
+
+        if self._hints_active:
+            if keyval == Gdk.KEY_Escape:
+                self._hide_hints()
+                return True
+            if keyval == Gdk.KEY_BackSpace:
+                self._hint_prefix = self._hint_prefix[:-1]
+                self._update_hint_badge_styles()
+                return True
+            uc = Gdk.keyval_to_unicode(keyval)
+            if uc > 0:
+                ch = chr(uc).lower()
+                if ch.isalpha():
+                    cand = self._hint_prefix + ch
+                    if cand in self._hint_map:
+                        target = self._hint_map[cand]
+                        self._hint_prefix = ""
+                        self._activate_hint_target(target)
+                    elif any(code.startswith(cand) for code in self._hint_map):
+                        self._hint_prefix = cand
+                        self._update_hint_badge_styles()
+                    else:
+                        self._hint_prefix = ""
+                        self._update_hint_badge_styles()
+                    return True
+
         if keyval == Gdk.KEY_Escape:
             if self._expanded_ssid or self._expanded_bt_mac or self._lan_expanded or self._hotspot_expanded:
                 self._expanded_ssid = None
@@ -379,6 +568,19 @@ class NetBtWindow(Gtk.ApplicationWindow):
                 return True
             self.get_application().quit()
             return True
+
+        # Spatial arrow-key focus movement outside text entries and dropdown popovers.
+        arrow_dirs = {
+            Gdk.KEY_Up: Gtk.DirectionType.UP,
+            Gdk.KEY_Down: Gtk.DirectionType.DOWN,
+            Gdk.KEY_Left: Gtk.DirectionType.LEFT,
+            Gdk.KEY_Right: Gtk.DirectionType.RIGHT,
+        }
+        if keyval in arrow_dirs and not (ctrl_mod or alt_mod or super_mod):
+            focus_w = self.get_focus()
+            if not (isinstance(focus_w, Gtk.Entry) or _in_popover(focus_w)):
+                if self.child_focus(arrow_dirs[keyval]):
+                    return True
         return False
 
     def _on_close_request(self, _win: Gtk.Window) -> bool:
@@ -915,6 +1117,7 @@ class NetBtWindow(Gtk.ApplicationWindow):
             # Clickable left+middle summary box toggles drawer
             click_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             click_wrap.set_hexpand(True)
+            _make_row_focusable(click_wrap, lambda n=net: self._toggle_wifi_drawer(n))
             gesture = Gtk.GestureClick()
             gesture.connect("released", lambda _g, _n, _x, _y, n=net: self._toggle_wifi_drawer(n))
             click_wrap.add_controller(gesture)
@@ -1476,6 +1679,7 @@ class NetBtWindow(Gtk.ApplicationWindow):
 
             click_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             click_wrap.set_hexpand(True)
+            _make_row_focusable(click_wrap, lambda mac=dev.mac: self._toggle_bt_drawer(mac))
             gesture = Gtk.GestureClick()
             gesture.connect("released", lambda _g, _n, _x, _y, mac=dev.mac: self._toggle_bt_drawer(mac))
             click_wrap.add_controller(gesture)

@@ -376,6 +376,35 @@ switch:checked slider {{
     padding: 6px;
     border: 1px solid @primary;
 }}
+
+button.action-btn:focus-visible,
+button.danger-btn:focus-visible,
+button.tab-btn:focus-visible,
+dropdown > button:focus-visible,
+switch:focus-visible,
+.row-click-area:focus-visible {{
+    outline: 2px solid @secondary;
+    outline-offset: 1px;
+    background-color: @bg-hover;
+}}
+
+.hint-badge {{
+    background-color: @primary;
+    color: @on_primary;
+    border: 1px solid #000000;
+    padding: 0px 5px;
+    font-size: 11px;
+    font-weight: 800;
+}}
+
+.hint-badge.matched {{
+    background-color: @secondary;
+    color: @on_primary;
+}}
+
+.hint-badge.dim {{
+    opacity: 0.25;
+}}
 """
 
 
