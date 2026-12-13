@@ -144,7 +144,7 @@ def build_css(palette: dict[str, str | float] | None = None) -> str:
 
 * {{
     font-family: "JetBrainsMono Nerd Font", "Cantarell", sans-serif;
-    font-size: 13px;
+    font-size: 14px;
     border-radius: 0px;
 }}
 
@@ -191,30 +191,30 @@ button.tab-btn.active-tab {{
 .section-title {{
     color: @primary;
     font-weight: 700;
-    font-size: 13px;
+    font-size: 14px;
 }}
 
 .dim-label {{
     color: @fg-muted;
-    font-size: 12px;
+    font-size: 13px;
 }}
 
 .ok-label {{
     color: @ok;
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 600;
 }}
 
 .accent-label {{
     color: @primary;
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 600;
 }}
 
 .mac-in-range {{
     background-color: @secondary;
     color: @on_primary;
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 700;
     padding: 1px 6px;
 }}
@@ -323,7 +323,7 @@ switch:checked slider {{
     border-top: 1px solid alpha(@primary, 0.35);
     padding: 5px 10px;
     color: @fg-muted;
-    font-size: 12px;
+    font-size: 13px;
 }}
 
 .qr-frame {{

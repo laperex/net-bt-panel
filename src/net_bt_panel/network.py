@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import secrets
 import shutil
 import subprocess
@@ -413,12 +415,30 @@ def _escape_wifi_qr(value: str) -> str:
     return value
 
 
-def generate_hotspot_qr_png(ssid: str, password: str) -> Path | None:
-    """Render a Wi-Fi QR PNG via qrencode and return its Path."""
+def generate_wifi_qr_png(
+    ssid: str,
+    password: str = "",
+    security: str = "WPA",
+    prefix: str = "wifi",
+) -> Path | None:
+    """Render a Wi-Fi credentials QR PNG via qrencode and return its Path."""
     if not shutil.which("qrencode") or not ssid:
         return None
-    payload = f"WIFI:T:WPA;S:{_escape_wifi_qr(ssid)};P:{_escape_wifi_qr(password)};;"
-    out_path = Path("/tmp/net-bt-panel-hotspot-qr.png")
+    sec_norm = security.upper()
+    if "WEP" in sec_norm:
+        auth = "WEP"
+    elif password:
+        auth = "WPA"
+    else:
+        auth = "nopass"
+    if auth == "nopass":
+        payload = f"WIFI:T:nopass;S:{_escape_wifi_qr(ssid)};;"
+    else:
+        payload = f"WIFI:T:{auth};S:{_escape_wifi_qr(ssid)};P:{_escape_wifi_qr(password)};;"
+
+    runtime_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    digest = hashlib.sha256(f"{prefix}:{ssid}:{auth}".encode("utf-8")).hexdigest()[:12]
+    out_path = runtime_dir / f"net-bt-panel-{prefix}-{digest}.png"
     rc, _, _ = run_cmd(
         ["qrencode", "-s", "6", "-m", "2", "-o", str(out_path), payload],
         timeout=5.0,
@@ -430,6 +450,11 @@ def generate_hotspot_qr_png(ssid: str, password: str) -> Path | None:
             pass
         return out_path
     return None
+
+
+def generate_hotspot_qr_png(ssid: str, password: str) -> Path | None:
+    """Render a Wi-Fi Hotspot QR PNG via qrencode and return its Path."""
+    return generate_wifi_qr_png(ssid=ssid, password=password, security="WPA", prefix="hotspot")
 
 
 def open_connection_editor(uuid: str | None = None) -> tuple[bool, str]:

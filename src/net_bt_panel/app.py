@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 import sys
 import threading
@@ -61,9 +62,18 @@ def _copy_text(text: str, on_done: Callable[[str], None]) -> None:
 
 
 class NetBtWindow(Gtk.ApplicationWindow):
-    def __init__(self, app: Gtk.Application, initial_tab: str = "wifi") -> None:
+    def __init__(
+        self,
+        app: Gtk.Application,
+        initial_tab: str = "wifi",
+        layout: str = "horizontal",
+    ) -> None:
         super().__init__(application=app, title="Network & Bluetooth")
-        self.set_default_size(510, 610)
+        self.layout = layout if layout in ("horizontal", "vertical") else "horizontal"
+        if self.layout == "horizontal":
+            self.set_default_size(880, 450)
+        else:
+            self.set_default_size(510, 610)
         self.set_resizable(True)
         self.add_css_class("netbt-window")
 
@@ -78,6 +88,8 @@ class NetBtWindow(Gtk.ApplicationWindow):
         self._expanded_ssid: str | None = None
         self._focus_pw_ssid: str | None = None
         self._revealed_psk_ssids: set[str] = set()
+        self._revealed_qr_ssids: set[str] = set()
+        self._wifi_qr_cache: dict[str, Path] = {}
         self._wifi_switch_sig = 0
 
         self._lan_hosts: list[lan.LanHost] = []
@@ -159,16 +171,9 @@ class NetBtWindow(Gtk.ApplicationWindow):
     # ---------- Network Page ----------
 
     def _build_wifi_page(self) -> Gtk.Widget:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        box.set_margin_top(10)
-        box.set_margin_bottom(8)
-        box.set_margin_start(10)
-        box.set_margin_end(10)
-
         # Card 1: Ethernet & Local IPs + compact LAN / Hotspot toggles
         net_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
         net_card.add_css_class("section-card")
-        box.append(net_card)
 
         top_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         net_card.append(top_hdr)
@@ -194,17 +199,14 @@ class NetBtWindow(Gtk.ApplicationWindow):
         # Collapsible LAN discovery card (hidden until toggled)
         self.lan_card_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.lan_card_wrap.set_visible(False)
-        box.append(self.lan_card_wrap)
 
         # Collapsible Hotspot card (hidden unless toggled or active)
         self.hs_card_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.hs_card_wrap.set_visible(False)
-        box.append(self.hs_card_wrap)
 
         # Card 2: Wi-Fi Control Bar
         wifi_ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         wifi_ctrl.add_css_class("section-card")
-        box.append(wifi_ctrl)
 
         w_title = Gtk.Label(label="󰤨  Wi-Fi", xalign=0.0)
         w_title.add_css_class("section-title")
@@ -224,28 +226,59 @@ class NetBtWindow(Gtk.ApplicationWindow):
         # Scrollable Wi-Fi ListBox
         scroll = Gtk.ScrolledWindow()
         scroll.set_vexpand(True)
+        scroll.set_hexpand(True)
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        box.append(scroll)
 
         self.wifi_list_box = Gtk.ListBox()
         self.wifi_list_box.set_selection_mode(Gtk.SelectionMode.NONE)
         self.wifi_list_box.add_css_class("item-list")
         scroll.set_child(self.wifi_list_box)
 
-        return box
+        if self.layout == "horizontal":
+            page = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            page.set_margin_top(10)
+            page.set_margin_bottom(8)
+            page.set_margin_start(10)
+            page.set_margin_end(10)
 
-    # ---------- Bluetooth Page ----------
+            left_scroll = Gtk.ScrolledWindow()
+            left_scroll.set_size_request(365, -1)
+            left_scroll.set_vexpand(True)
+            left_scroll.set_hexpand(False)
+            left_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            page.append(left_scroll)
 
-    def _build_bt_page(self) -> Gtk.Widget:
+            left_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            left_col.append(net_card)
+            left_col.append(self.lan_card_wrap)
+            left_col.append(self.hs_card_wrap)
+            left_scroll.set_child(left_col)
+
+            right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            right_col.set_hexpand(True)
+            right_col.set_vexpand(True)
+            right_col.append(wifi_ctrl)
+            right_col.append(scroll)
+            page.append(right_col)
+            return page
+
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_margin_top(10)
         box.set_margin_bottom(8)
         box.set_margin_start(10)
         box.set_margin_end(10)
+        box.append(net_card)
+        box.append(self.lan_card_wrap)
+        box.append(self.hs_card_wrap)
+        box.append(wifi_ctrl)
+        box.append(scroll)
+        return box
 
+    # ---------- Bluetooth Page ----------
+
+    def _build_bt_page(self) -> Gtk.Widget:
         ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         ctrl.add_css_class("section-card")
-        box.append(ctrl)
 
         bt_title = Gtk.Label(label="󰂯  Bluetooth", xalign=0.0)
         bt_title.add_css_class("section-title")
@@ -262,16 +295,43 @@ class NetBtWindow(Gtk.ApplicationWindow):
         self._bt_switch_sig = self.bt_switch.connect("state-set", self._on_bt_power_switch)
         ctrl.append(self.bt_switch)
 
+        self.bt_summary_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+
         scroll = Gtk.ScrolledWindow()
         scroll.set_vexpand(True)
+        scroll.set_hexpand(True)
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        box.append(scroll)
 
         self.bt_list_box = Gtk.ListBox()
         self.bt_list_box.set_selection_mode(Gtk.SelectionMode.NONE)
         self.bt_list_box.add_css_class("item-list")
         scroll.set_child(self.bt_list_box)
 
+        if self.layout == "horizontal":
+            page = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            page.set_margin_top(10)
+            page.set_margin_bottom(8)
+            page.set_margin_start(10)
+            page.set_margin_end(10)
+
+            left_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            left_col.set_size_request(295, -1)
+            left_col.set_hexpand(False)
+            left_col.set_vexpand(True)
+            left_col.append(ctrl)
+            left_col.append(self.bt_summary_box)
+            page.append(left_col)
+
+            page.append(scroll)
+            return page
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_margin_top(10)
+        box.set_margin_bottom(8)
+        box.set_margin_start(10)
+        box.set_margin_end(10)
+        box.append(ctrl)
+        box.append(scroll)
         return box
 
     # ---------- Shared Helpers ----------
@@ -1004,6 +1064,47 @@ class NetBtWindow(Gtk.ApplicationWindow):
                     cp_psk.connect("clicked", lambda _b, p=details.psk: _copy_text(p, self.set_status))
                     row2.append(cp_psk)
 
+                qr_shown = net.ssid in self._revealed_qr_ssids
+                qr_btn = Gtk.Button(label="Hide QR" if qr_shown else "󰐲 Show QR")
+                qr_btn.add_css_class("action-btn")
+                if qr_shown:
+                    qr_btn.add_css_class("active-toggle")
+                qr_btn.connect(
+                    "clicked",
+                    lambda _b, s=net.ssid, p=details.psk, sec=net.security: self._toggle_wifi_qr(
+                        s, p, sec
+                    ),
+                )
+                row2.append(qr_btn)
+
+                if qr_shown:
+                    qr_path = self._wifi_qr_cache.get(net.ssid)
+                    if qr_path is None:
+                        qr_path = network.generate_wifi_qr_png(
+                            net.ssid, details.psk, net.security, prefix="wifi"
+                        )
+                        if qr_path is not None:
+                            self._wifi_qr_cache[net.ssid] = qr_path
+                    if qr_path is not None and qr_path.is_file():
+                        qr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                        drawer.append(qr_box)
+                        qr_frame = Gtk.Box()
+                        qr_frame.add_css_class("qr-frame")
+                        qr_frame.set_halign(Gtk.Align.START)
+                        pic = Gtk.Picture.new_for_filename(str(qr_path))
+                        pic.set_size_request(130, 130)
+                        pic.set_can_shrink(False)
+                        qr_frame.append(pic)
+                        qr_box.append(qr_frame)
+
+                        hint = Gtk.Label(
+                            label=f"Scan to join\nSSID: {net.ssid}",
+                            xalign=0.0,
+                        )
+                        hint.add_css_class("dim-label")
+                        hint.set_valign(Gtk.Align.CENTER)
+                        qr_box.append(hint)
+
         return drawer
 
     def _toggle_psk_reveal(self, ssid: str) -> None:
@@ -1011,6 +1112,17 @@ class NetBtWindow(Gtk.ApplicationWindow):
             self._revealed_psk_ssids.remove(ssid)
         else:
             self._revealed_psk_ssids.add(ssid)
+        self._render_wifi_list()
+
+    def _toggle_wifi_qr(self, ssid: str, password: str, security: str) -> None:
+        if ssid in self._revealed_qr_ssids:
+            self._revealed_qr_ssids.remove(ssid)
+        else:
+            self._revealed_qr_ssids.add(ssid)
+            if ssid not in self._wifi_qr_cache:
+                path = network.generate_wifi_qr_png(ssid, password, security, prefix="wifi")
+                if path is not None:
+                    self._wifi_qr_cache[ssid] = path
         self._render_wifi_list()
 
     def _on_wifi_autoconnect(self, ssid: str, ref: str, is_uuid: bool, enabled: bool) -> None:
@@ -1098,6 +1210,53 @@ class NetBtWindow(Gtk.ApplicationWindow):
         self.bt_switch.set_active(ad.powered)
         self.bt_switch.set_state(ad.powered)
         self.bt_switch.handler_unblock(self._bt_switch_sig)
+
+        _clear_children(self.bt_summary_box)
+        if self.layout != "horizontal":
+            return
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        card.add_css_class("section-card")
+        self.bt_summary_box.append(card)
+
+        hdr = Gtk.Label(label=f"Adapter: {ad.alias or 'hci0'}", xalign=0.0)
+        hdr.add_css_class("section-title")
+        card.append(hdr)
+
+        mac_lbl = Gtk.Label(label=ad.address or "Unknown MAC", xalign=0.0)
+        mac_lbl.add_css_class("dim-label")
+        card.append(mac_lbl)
+
+        connected = [d for d in self._bt_devices if d.connected]
+        in_range_cnt = sum(1 for d in self._bt_devices if d.in_range)
+        paired_cnt = sum(1 for d in self._bt_devices if d.paired)
+
+        stats = Gtk.Label(
+            label=f"Paired: {paired_cnt} · In range: {in_range_cnt}",
+            xalign=0.0,
+        )
+        stats.add_css_class("dim-label")
+        card.append(stats)
+
+        if connected:
+            for d in connected:
+                bat = f" · 󰁹 {d.battery}%" if d.battery is not None else ""
+                clbl = Gtk.Label(label=f"● {d.name}{bat}", xalign=0.0)
+                clbl.add_css_class("ok-label")
+                clbl.set_ellipsize(Pango.EllipsizeMode.END)
+                card.append(clbl)
+        else:
+            none_lbl = Gtk.Label(label="No active Bluetooth connection", xalign=0.0)
+            none_lbl.add_css_class("dim-label")
+            card.append(none_lbl)
+
+        tip = Gtk.Label(
+            label="Tip: Scan highlights in-range MACs. Click a device row for Trust / Block / Pair controls.",
+            xalign=0.0,
+        )
+        tip.add_css_class("dim-label")
+        tip.set_wrap(True)
+        card.append(tip)
 
     def _on_bt_power_switch(self, _sw: Gtk.Switch, state: bool) -> bool:
         if not state:
@@ -1393,8 +1552,15 @@ class NetBtApp(Gtk.Application):
     def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
         args = command_line.get_arguments()[1:]
         tab = "bluetooth" if ("--bluetooth" in args or "--bt" in args or "-b" in args) else "wifi"
+        default_layout = os.environ.get("NET_BT_LAYOUT", "horizontal")
+        if "--vertical" in args:
+            layout = "vertical"
+        elif "--horizontal" in args:
+            layout = "horizontal"
+        else:
+            layout = default_layout
         if self.window is None:
-            self.window = NetBtWindow(self, initial_tab=tab)
+            self.window = NetBtWindow(self, initial_tab=tab, layout=layout)
             self.window.present()
         else:
             if self.window.is_visible() and self.window.active_tab == tab:
