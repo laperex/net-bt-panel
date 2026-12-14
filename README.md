@@ -68,6 +68,19 @@ NET_BT_LAYOUT=vertical net-bt-panel
 
 Re-running with the same active tab toggles/closes the panel cleanly.
 
+## Configuration
+
+Optional `~/.config/net-bt-panel/config.toml` (honours `$XDG_CONFIG_HOME`):
+
+```toml
+[theme]
+border_width = 0           # 0 = borderless (default), 1+ = square window border
+border_color = "#cba6f7"   # optional hex; default: palette primary
+```
+
+`NET_BT_BORDER_WIDTH=<n>` overrides `border_width`. Changes to the config apply live.
+This controls only the GTK window border. A compositor border (e.g. niri `border` / `focus-ring`) is configured in the compositor.
+
 ## Repository Layout
 
 ```text

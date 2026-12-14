@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import tomllib
 from pathlib import Path
 from typing import Callable
 
@@ -41,6 +43,42 @@ def _palette_path() -> Path:
 
 def _gtk_colors_path() -> Path:
     return Path.home() / ".config" / "gtk-4.0" / "theme-colors.css"
+
+
+def _config_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "net-bt-panel" / "config.toml"
+
+
+_HEX_RE = re.compile(r"^#[0-9a-fA-F]{3,8}$")
+
+
+def load_border() -> tuple[int, str]:
+    """Window border (width_px, css_color). Width 0 = borderless.
+
+    ~/.config/net-bt-panel/config.toml:
+        [theme]
+        border_width = 0          # 0 = none, 1+ = square border
+        border_color = "#cba6f7"  # optional hex, default: palette primary
+    NET_BT_BORDER_WIDTH overrides border_width.
+    """
+    width, color = 0, "@primary"
+    try:
+        with _config_path().open("rb") as f:
+            theme = tomllib.load(f).get("theme", {})
+        width = int(theme.get("border_width", width))
+        c = theme.get("border_color")
+        if isinstance(c, str) and _HEX_RE.match(c):
+            color = c
+    except (OSError, tomllib.TOMLDecodeError, ValueError, TypeError):
+        pass
+    env = os.environ.get("NET_BT_BORDER_WIDTH")
+    if env:
+        try:
+            width = int(env)
+        except ValueError:
+            pass
+    return max(width, 0), color
 
 
 def _hex_to_rgb(color: str) -> tuple[int, int, int] | None:
@@ -168,6 +206,9 @@ def build_css(
     hdr_bg = rgba(bg_hex, min(0.99, win_alpha + 0.05))
     hover_bg = rgba(primary, 0.14)
 
+    bw, bcol = load_border()
+    win_border = "border: none;" if bw == 0 else f"border: {bw}px solid {bcol};"
+
     return f"""
 @define-color primary {primary};
 @define-color on_primary {on_primary};
@@ -189,7 +230,7 @@ def build_css(
 window.netbt-window {{
     background-color: @bg;
     color: @fg;
-    border: 1px solid @primary;
+    {win_border}
 }}
 
 .panel-header {{

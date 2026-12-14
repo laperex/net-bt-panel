@@ -7,7 +7,7 @@ name = "net-bt-panel"
 version = "0.6.0"
 description = "Catppuccin-themed GTK4 Network, LAN Discovery, Hotspot, and Bluetooth utility for Niri"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "MIT"
 dependencies = []
 
