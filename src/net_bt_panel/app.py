@@ -15,8 +15,10 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
-from . import audio, bluetooth, hints, lan, network, notify
+from . import audio, bluetooth, config, hints, lan, log, network, notify
 from .theme import ThemeWatcher, load_palette
+
+_LOG = log.get_logger("net_bt_panel.app")
 
 APP_ID = "org.laperex.netbtpanel"
 
@@ -126,11 +128,19 @@ class NetBtWindow(Gtk.ApplicationWindow):
     def __init__(
         self,
         app: Gtk.Application,
-        initial_tab: str = "wifi",
-        layout: str = "horizontal",
+        initial_tab: str | None = None,
+        layout: str | None = None,
+        cfg: config.AppConfig | None = None,
+        cli_log_level: str | None = None,
+        cli_debug: bool = False,
     ) -> None:
         super().__init__(application=app, title="Network & Bluetooth")
-        self.layout = layout if layout in ("horizontal", "vertical") else "horizontal"
+        self.cfg = cfg or config.load_config(ensure_exists=True)
+        self._cli_log_level = cli_log_level
+        self._cli_debug = cli_debug
+
+        chosen_layout = layout or self.cfg.general.layout
+        self.layout = chosen_layout if chosen_layout in ("horizontal", "vertical") else "horizontal"
         if self.layout == "horizontal":
             self.set_default_size(1160, 620)
         else:
@@ -138,8 +148,12 @@ class NetBtWindow(Gtk.ApplicationWindow):
         self.set_resizable(True)
         self.add_css_class("netbt-window")
 
-        self.theme_watcher = ThemeWatcher()
-        self.active_tab = initial_tab if initial_tab in ("wifi", "bluetooth") else "wifi"
+        self.theme_watcher = ThemeWatcher(on_change=self._on_config_reloaded)
+        self.active_tab = (
+            initial_tab
+            if initial_tab in ("wifi", "bluetooth")
+            else self.cfg.general.default_tab
+        )
 
         # Network & LAN state
         self._net_status = network.NetworkStatus()
@@ -158,7 +172,7 @@ class NetBtWindow(Gtk.ApplicationWindow):
         self._lan_scanning = False
 
         self._hotspot_expanded = False
-        self._hotspot_band = "bg"
+        self._hotspot_band = self.cfg.general.hotspot_band
         self._hotspot_qr_path: Path | None = None
 
         # Bluetooth state
@@ -171,8 +185,9 @@ class NetBtWindow(Gtk.ApplicationWindow):
         self._bt_scan_timer_id = 0
         self._bt_we_started_scan = False
 
-        # Hold-Alt hint overlay state
+        # Alt hint overlay state ("hold" or "toggle")
         self._alt_held = False
+        self._hint_close_on_release = True
         self._hints_active = False
         self._hint_prefix = ""
         self._hint_map: dict[str, Gtk.Widget] = {}
@@ -407,9 +422,35 @@ class NetBtWindow(Gtk.ApplicationWindow):
 
     # ---------- Shared Helpers ----------
 
+    def _on_config_reloaded(self) -> None:
+        self.cfg = config.load_config(ensure_exists=False)
+        log.configure_logging(
+            self.cfg.logging,
+            component="net-bt-panel",
+            cli_level=self._cli_log_level,
+            to_stderr=self._cli_debug,
+        )
+        if not self._net_status.hotspot_active:
+            self._hotspot_band = self.cfg.general.hotspot_band
+        if self._hints_active:
+            self._hide_hints()
+        self._render_bt_devices()
+
+    def _send_notify(
+        self,
+        title: str,
+        body: str,
+        icon: str = "network-wireless",
+        urgency: str = "normal",
+        sync_key: str | None = None,
+    ) -> None:
+        if self.cfg.general.notifications:
+            notify.notify_event(title, body, icon=icon, urgency=urgency, sync_key=sync_key)
+
     def _on_window_active_changed(self, _win: Gtk.Window, _pspec: object = None) -> None:
         if not self.is_active():
             self._alt_held = False
+            self._hint_close_on_release = True
             self._hide_hints()
 
     def _show_hints(self) -> None:
@@ -421,7 +462,7 @@ class NetBtWindow(Gtk.ApplicationWindow):
         )
         if not targets:
             return
-        codes = hints.prefix_free_codes(len(targets))
+        codes = hints.prefix_free_codes(len(targets), alphabet=self.cfg.keyboard.hint_letters)
         for (widget, x, y), code in zip(targets, codes):
             badge = Gtk.Label(label=code.upper())
             badge.add_css_class("hint-badge")
@@ -451,15 +492,18 @@ class NetBtWindow(Gtk.ApplicationWindow):
             elif pref and code.startswith(pref):
                 badge.add_css_class("matched")
 
+    def _finish_hint_activation(self) -> None:
+        if self.cfg.keyboard.alt_hint_mode == "hold" and self._alt_held:
+            GLib.timeout_add(75, lambda: (self._show_hints() if self._alt_held else None, False)[1])
+        else:
+            self._hide_hints()
+
     def _activate_hint_target(self, widget: Gtk.Widget) -> None:
         custom_cb = getattr(widget, "_hint_activate", None)
         if callable(custom_cb):
             widget.grab_focus()
             custom_cb()
-            if self._alt_held:
-                GLib.timeout_add(70, lambda: (self._show_hints() if self._alt_held else None, False)[1])
-            else:
-                self._hide_hints()
+            self._finish_hint_activation()
             return
 
         if isinstance(widget, Gtk.Entry):
@@ -480,10 +524,7 @@ class NetBtWindow(Gtk.ApplicationWindow):
             widget.grab_focus()
             widget.emit("clicked")
 
-        if self._alt_held:
-            GLib.timeout_add(80, lambda: (self._show_hints() if self._alt_held else None, False)[1])
-        else:
-            self._hide_hints()
+        self._finish_hint_activation()
 
     def _on_key_released(
         self,
@@ -494,7 +535,9 @@ class NetBtWindow(Gtk.ApplicationWindow):
     ) -> None:
         if keyval in (Gdk.KEY_Alt_L, Gdk.KEY_Alt_R):
             self._alt_held = False
-            self._hide_hints()
+            if self.cfg.keyboard.alt_hint_mode == "hold" or self._hint_close_on_release:
+                self._hide_hints()
+            self._hint_close_on_release = False
 
     def _on_key_pressed(
         self,
@@ -515,17 +558,27 @@ class NetBtWindow(Gtk.ApplicationWindow):
             (self.bt_tab_btn if nxt == "bluetooth" else self.wifi_tab_btn).grab_focus()
             return True
 
-        if keyval == Gdk.KEY_F5:
+        if keyval == Gdk.KEY_F5 and self.cfg.keyboard.enable_f5_refresh:
             self._hide_hints()
             self.refresh_all()
             return True
 
-        # Hold Alt while focused to show foot-style quick-jump badges over visible controls.
+        # Alt hint overlay ("hold" vs "toggle")
         if keyval in (Gdk.KEY_Alt_L, Gdk.KEY_Alt_R):
             if not (ctrl_mod or super_mod):
+                if self._alt_held:
+                    return True
                 self._alt_held = True
-                if not self._hints_active:
-                    self._show_hints()
+                if self.cfg.keyboard.alt_hint_mode == "toggle":
+                    if self._hints_active:
+                        self._hint_close_on_release = True
+                    else:
+                        self._hint_close_on_release = False
+                        self._show_hints()
+                else:
+                    self._hint_close_on_release = True
+                    if not self._hints_active:
+                        self._show_hints()
                 return True
             return False
 
@@ -576,7 +629,11 @@ class NetBtWindow(Gtk.ApplicationWindow):
             Gdk.KEY_Left: Gtk.DirectionType.LEFT,
             Gdk.KEY_Right: Gtk.DirectionType.RIGHT,
         }
-        if keyval in arrow_dirs and not (ctrl_mod or alt_mod or super_mod):
+        if (
+            self.cfg.keyboard.enable_arrow_navigation
+            and keyval in arrow_dirs
+            and not (ctrl_mod or alt_mod or super_mod)
+        ):
             focus_w = self.get_focus()
             if not (isinstance(focus_w, Gtk.Entry) or _in_popover(focus_w)):
                 if self.child_focus(arrow_dirs[keyval]):
@@ -983,7 +1040,7 @@ class NetBtWindow(Gtk.ApplicationWindow):
         ssid_lbl.set_size_request(70, -1)
         ssid_entry = Gtk.Entry()
         ssid_entry.set_hexpand(True)
-        ssid_entry.set_text(f"{socket.gethostname()}-Hotspot")
+        ssid_entry.set_text(self.cfg.general.hotspot_ssid or f"{socket.gethostname()}-Hotspot")
         ssid_row.append(ssid_lbl)
         ssid_row.append(ssid_entry)
 
@@ -1052,15 +1109,16 @@ class NetBtWindow(Gtk.ApplicationWindow):
         def _done(res) -> None:
             ok, msg = res
             self.set_status(msg if ok else f"Error: {msg}")
+            _LOG.info("hotspot start ok=%s msg=%s", ok, msg)
             if ok:
-                notify.notify_event(
+                self._send_notify(
                     "Hotspot Started",
                     clean_ssid,
                     icon="network-wireless-hotspot",
                     sync_key=f"nm-dev-{ifname}",
                 )
             else:
-                notify.notify_event(
+                self._send_notify(
                     "Hotspot Failed",
                     msg,
                     icon="dialog-error",
@@ -1438,12 +1496,13 @@ class NetBtWindow(Gtk.ApplicationWindow):
         def _done(res) -> None:
             ok, msg = res
             self.set_status(msg if ok else f"Error: {msg}")
+            _LOG.info("net action ok=%s msg=%s", ok, msg)
             if notify_info is not None:
                 title, body, icon, sync_key = notify_info
                 if ok:
-                    notify.notify_event(title, body, icon=icon, sync_key=sync_key)
+                    self._send_notify(title, body, icon=icon, sync_key=sync_key)
                 else:
-                    notify.notify_event("Network Error", msg, icon="dialog-error", sync_key=sync_key)
+                    self._send_notify("Network Error", msg, icon="dialog-error", sync_key=sync_key)
             if invalidate_ssid:
                 self._wifi_details_cache.pop(invalidate_ssid, None)
             self.refresh_network(rescan=False)
@@ -1695,7 +1754,7 @@ class NetBtWindow(Gtk.ApplicationWindow):
             name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
             vbox.append(name_lbl)
 
-            pal = load_palette()
+            pal = load_palette(self.cfg)
             sec_bg = str(pal.get("secondary", "#8abeb7"))
             on_pri = str(pal.get("on_primary", "#000000"))
             ok_fg = str(pal.get("success", "#a6e3a1"))
@@ -2032,11 +2091,12 @@ class NetBtWindow(Gtk.ApplicationWindow):
         def _done(res) -> None:
             ok, msg = res
             self.set_status(msg if ok else f"Error: {msg}")
+            _LOG.info("bt action ok=%s msg=%s", ok, msg)
             if ok and notify_info is not None:
                 title, body, icon, sync_key = notify_info
-                notify.notify_event(title, body, icon=icon, sync_key=sync_key)
+                self._send_notify(title, body, icon=icon, sync_key=sync_key)
             elif not ok and notify_info is not None:
-                notify.notify_event(
+                self._send_notify(
                     "Bluetooth Action Failed",
                     msg,
                     icon="dialog-error",
@@ -2063,16 +2123,49 @@ class NetBtApp(Gtk.Application):
 
     def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
         args = command_line.get_arguments()[1:]
-        tab = "bluetooth" if ("--bluetooth" in args or "--bt" in args or "-b" in args) else "wifi"
-        default_layout = os.environ.get("NET_BT_LAYOUT", "horizontal")
+        cfg = config.load_config(ensure_exists=True)
+        cli_debug = "--debug" in args
+        cli_log_level: str | None = "DEBUG" if cli_debug else None
+        for idx, tok in enumerate(args):
+            if tok.startswith("--log-level="):
+                cli_log_level = tok.split("=", 1)[1].strip().upper()
+            elif tok == "--log-level" and idx + 1 < len(args):
+                cli_log_level = args[idx + 1].strip().upper()
+
+        log.configure_logging(
+            cfg.logging,
+            component="net-bt-panel",
+            cli_level=cli_log_level,
+            to_stderr=cli_debug,
+        )
+
+        if "--bluetooth" in args or "--bt" in args or "-b" in args:
+            tab = "bluetooth"
+        elif "--wifi" in args or "--network" in args:
+            tab = "wifi"
+        else:
+            tab = cfg.general.default_tab
+
+        env_layout = os.environ.get("NET_BT_LAYOUT", "").strip().lower()
         if "--vertical" in args:
             layout = "vertical"
         elif "--horizontal" in args:
             layout = "horizontal"
+        elif env_layout in ("horizontal", "vertical"):
+            layout = env_layout
         else:
-            layout = default_layout
+            layout = cfg.general.layout
+
         if self.window is None:
-            self.window = NetBtWindow(self, initial_tab=tab, layout=layout)
+            _LOG.info("launching net-bt-panel tab=%s layout=%s alt_mode=%s", tab, layout, cfg.keyboard.alt_hint_mode)
+            self.window = NetBtWindow(
+                self,
+                initial_tab=tab,
+                layout=layout,
+                cfg=cfg,
+                cli_log_level=cli_log_level,
+                cli_debug=cli_debug,
+            )
             self.window.present()
         else:
             if self.window.is_visible() and self.window.active_tab == tab:

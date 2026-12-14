@@ -13,6 +13,10 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk
 
+from . import config, log
+
+_LOG = log.get_logger("net_bt_panel.theme")
+
 DEFAULT_PALETTE: dict[str, str | float] = {
     "primary": "#d59298",
     "on_primary": "#000000",
@@ -60,49 +64,73 @@ def rgba(color: str, alpha: float) -> str:
     return f"rgba({r}, {g}, {b}, {alpha:.2f})"
 
 
-def load_palette() -> dict[str, str | float]:
-    """Load theme palette from palette.json, falling back to theme-colors.css."""
+def _read_json_palette(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def load_palette(cfg: config.AppConfig | None = None) -> dict[str, str | float]:
+    """Load effective theme palette: defaults -> theme-switch -> config [colors]."""
+    cfg = cfg or config.load_config(ensure_exists=False)
     palette = dict(DEFAULT_PALETTE)
-    pjson = _palette_path()
-    if pjson.is_file():
-        try:
-            data = json.loads(pjson.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                for key, default_val in DEFAULT_PALETTE.items():
+
+    if cfg.theme.sync_theme_switch:
+        loaded = False
+        for candidate in (config.theme_json_path(), _palette_path()):
+            data = _read_json_palette(candidate)
+            if data is not None:
+                for key in DEFAULT_PALETTE:
                     if key in data and data[key] is not None:
                         palette[key] = data[key]
-                return palette
-        except (OSError, json.JSONDecodeError):
-            pass
+                loaded = True
+                break
 
-    css_path = _gtk_colors_path()
-    if css_path.is_file():
-        try:
-            text = css_path.read_text(encoding="utf-8")
-            found = {m.group(1): m.group(2).strip() for m in _DEFINE_COLOR_RE.finditer(text)}
-            mapping = {
-                "primary": "primary",
-                "on_primary": "on_primary",
-                "secondary": "secondary",
-                "background": "bg-solid",
-                "surface": "surface",
-                "foreground": "foreground",
-                "muted": "fg-muted",
-                "urgent": "urgent",
-                "alert": "alert",
-                "warn": "warn",
-            }
-            for pkey, ckey in mapping.items():
-                if ckey in found and found[ckey].startswith("#"):
-                    palette[pkey] = found[ckey]
-        except OSError:
-            pass
+        if not loaded:
+            css_path = _gtk_colors_path()
+            if css_path.is_file():
+                try:
+                    text = css_path.read_text(encoding="utf-8")
+                    found = {m.group(1): m.group(2).strip() for m in _DEFINE_COLOR_RE.finditer(text)}
+                    mapping = {
+                        "primary": "primary",
+                        "on_primary": "on_primary",
+                        "secondary": "secondary",
+                        "background": "bg-solid",
+                        "surface": "surface",
+                        "foreground": "foreground",
+                        "muted": "fg-muted",
+                        "urgent": "urgent",
+                        "alert": "alert",
+                        "warn": "warn",
+                    }
+                    for pkey, ckey in mapping.items():
+                        if ckey in found and found[ckey].startswith("#"):
+                            palette[pkey] = found[ckey]
+                except OSError:
+                    pass
+
+    # Explicit user overrides in config.toml always take highest priority.
+    for key, hex_val in cfg.colors.items():
+        palette[key] = hex_val
+
+    palette.setdefault("hint_bg", palette["primary"])
+    palette.setdefault("hint_fg", palette["on_primary"])
+    palette.setdefault("focus_ring", palette["secondary"])
     return palette
 
 
-def build_css(palette: dict[str, str | float] | None = None) -> str:
-    """Render the Catppuccin-Black 0px square-edge CSS matching the original panel."""
-    p = palette or load_palette()
+def build_css(
+    palette: dict[str, str | float] | None = None,
+    cfg: config.AppConfig | None = None,
+) -> str:
+    """Render square-edge Catppuccin CSS from resolved palette and user config."""
+    cfg = cfg or config.load_config(ensure_exists=False)
+    p = palette or load_palette(cfg)
     primary = str(p["primary"])
     on_primary = str(p["on_primary"])
     secondary = str(p["secondary"])
@@ -111,10 +139,20 @@ def build_css(palette: dict[str, str | float] | None = None) -> str:
     fg = str(p["foreground"])
     urgent = str(p["urgent"])
     success = str(p["success"])
+    hint_bg = str(p.get("hint_bg", primary))
+    hint_fg = str(p.get("hint_fg", on_primary))
+    focus_ring = str(p.get("focus_ring", secondary))
 
-    # Keep dark obsidian card contrast even when palette.json specifies near-black surface.
+    font_family = cfg.theme.font_family.replace('"', '\\"')
+    fs = cfg.theme.font_size
+    fs_sub = max(10, fs - 1)
+    fs_hint = max(10, fs - 3)
+    radius = cfg.theme.border_radius
+    win_alpha = cfg.theme.transparency
+
+    # Keep dark obsidian card contrast even when background is #000000.
     bg_rgb = _hex_to_rgb(bg_hex)
-    if bg_rgb == (0, 0, 0):
+    if bg_rgb == (0, 0, 0) and "surface" not in cfg.colors:
         card_bg = "rgba(14, 14, 20, 0.92)"
         row_bg = "rgba(8, 8, 12, 0.85)"
         drawer_bg = "rgba(20, 12, 18, 0.95)"
@@ -125,9 +163,9 @@ def build_css(palette: dict[str, str | float] | None = None) -> str:
         drawer_bg = rgba(bg_hex, 0.94)
         entry_bg = bg_hex
 
-    fg_muted = rgba(fg, 0.65)
-    win_bg = rgba(bg_hex, 0.93)
-    hdr_bg = rgba(bg_hex, 0.98)
+    fg_muted = cfg.colors.get("muted") or rgba(fg, 0.65)
+    win_bg = rgba(bg_hex, win_alpha)
+    hdr_bg = rgba(bg_hex, min(0.99, win_alpha + 0.05))
     hover_bg = rgba(primary, 0.14)
 
     return f"""
@@ -143,9 +181,9 @@ def build_css(palette: dict[str, str | float] | None = None) -> str:
 @define-color ok {success};
 
 * {{
-    font-family: "JetBrainsMono Nerd Font", "Cantarell", sans-serif;
-    font-size: 14px;
-    border-radius: 0px;
+    font-family: "{font_family}", "Cantarell", sans-serif;
+    font-size: {fs}px;
+    border-radius: {radius}px;
 }}
 
 window.netbt-window {{
@@ -191,30 +229,30 @@ button.tab-btn.active-tab {{
 .section-title {{
     color: @primary;
     font-weight: 700;
-    font-size: 14px;
+    font-size: {fs}px;
 }}
 
 .dim-label {{
     color: @fg-muted;
-    font-size: 13px;
+    font-size: {fs_sub}px;
 }}
 
 .ok-label {{
     color: @ok;
-    font-size: 13px;
+    font-size: {fs_sub}px;
     font-weight: 600;
 }}
 
 .accent-label {{
     color: @primary;
-    font-size: 13px;
+    font-size: {fs_sub}px;
     font-weight: 600;
 }}
 
 .mac-in-range {{
     background-color: @secondary;
     color: @on_primary;
-    font-size: 13px;
+    font-size: {fs_sub}px;
     font-weight: 700;
     padding: 1px 6px;
 }}
@@ -368,7 +406,7 @@ switch:checked slider {{
     border-top: 1px solid alpha(@primary, 0.35);
     padding: 5px 10px;
     color: @fg-muted;
-    font-size: 13px;
+    font-size: {fs_sub}px;
 }}
 
 .qr-frame {{
@@ -383,17 +421,17 @@ button.tab-btn:focus-visible,
 dropdown > button:focus-visible,
 switch:focus-visible,
 .row-click-area:focus-visible {{
-    outline: 2px solid @secondary;
+    outline: 2px solid {focus_ring};
     outline-offset: 1px;
     background-color: @bg-hover;
 }}
 
 .hint-badge {{
-    background-color: @primary;
-    color: @on_primary;
+    background-color: {hint_bg};
+    color: {hint_fg};
     border: 1px solid #000000;
     padding: 0px 5px;
-    font-size: 11px;
+    font-size: {fs_hint}px;
     font-weight: 800;
 }}
 
@@ -430,9 +468,11 @@ class ThemeWatcher:
                 Gtk.STYLE_PROVIDER_PRIORITY_USER + 10,
             )
 
-    def apply(self) -> None:
-        css = build_css(load_palette())
+    def apply(self, cfg: config.AppConfig | None = None) -> config.AppConfig:
+        loaded_cfg = cfg or config.load_config(ensure_exists=True)
+        css = build_css(load_palette(loaded_cfg), loaded_cfg)
         self.provider.load_from_string(css)
+        return loaded_cfg
 
     def _schedule_reload(self) -> None:
         if self._debounce_id:
@@ -440,7 +480,8 @@ class ThemeWatcher:
 
         def _do_reload() -> bool:
             self._debounce_id = 0
-            self.apply()
+            new_cfg = self.apply()
+            _LOG.info("reloaded config/theme (alt_hint_mode=%s)", new_cfg.keyboard.alt_hint_mode)
             if self._on_change is not None:
                 self._on_change()
             return False
@@ -449,6 +490,7 @@ class ThemeWatcher:
 
     def _watch_files(self) -> None:
         watch_targets = [
+            config.config_dir(),
             _palette_path().parent,
             _gtk_colors_path().parent,
         ]
@@ -478,5 +520,5 @@ class ThemeWatcher:
         ):
             return
         name = file_obj.get_basename() or ""
-        if name in {"palette.json", "theme-colors.css"}:
+        if name in {"config.toml", "theme.json", "palette.json", "theme-colors.css"}:
             self._schedule_reload()

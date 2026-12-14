@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
 from typing import Sequence
+
+_LOG = logging.getLogger("net_bt_panel.utils")
 
 _ANSI_RE = re.compile(
     r"\x1b\[[0-9;?]*[ -/]*[@-~]"  # CSI sequences like \x1b[0;93m
@@ -49,6 +52,20 @@ def split_nmcli(line: str) -> list[str]:
     return [part.replace(r"\:", ":").replace(r"\\", "\\") for part in parts]
 
 
+def _redact_args(args: Sequence[str]) -> str:
+    masked: list[str] = []
+    redact_next = False
+    for tok in args:
+        if redact_next:
+            masked.append("***")
+            redact_next = False
+        else:
+            masked.append(tok)
+            if tok == "password":
+                redact_next = True
+    return " ".join(masked)
+
+
 def run_cmd(
     args: Sequence[str],
     timeout: float = 15.0,
@@ -58,6 +75,8 @@ def run_cmd(
     env["TERM"] = "dumb"
     env["NO_COLOR"] = "1"
     env["LC_ALL"] = "C"
+    cmd_repr = _redact_args(args)
+    _LOG.debug("exec: %s", cmd_repr)
     try:
         proc = subprocess.run(
             list(args),
@@ -66,10 +85,17 @@ def run_cmd(
             timeout=timeout,
             env=env,
         )
-        return proc.returncode, strip_ansi(proc.stdout), strip_ansi(proc.stderr)
+        out = strip_ansi(proc.stdout)
+        err = strip_ansi(proc.stderr)
+        if proc.returncode != 0:
+            _LOG.debug("exit=%d (%s): %s", proc.returncode, cmd_repr, clean_status_line(err or out))
+        return proc.returncode, out, err
     except subprocess.TimeoutExpired:
-        return 124, "", f"Timed out after {timeout:.0f}s: {' '.join(args)}"
+        _LOG.warning("timeout after %.0fs: %s", timeout, cmd_repr)
+        return 124, "", f"Timed out after {timeout:.0f}s: {cmd_repr}"
     except FileNotFoundError:
+        _LOG.warning("command not found: %s", args[0])
         return 127, "", f"Command not found: {args[0]}"
     except Exception as exc:
+        _LOG.warning("exec failed (%s): %s", cmd_repr, exc)
         return 1, "", str(exc)

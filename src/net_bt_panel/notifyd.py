@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
 import signal
 import sys
 
 from gi.repository import Gio, GLib
 
-from . import bluetooth, network
+from . import bluetooth, config, log, network
 from .notify import notify_event
 from .utils import run_cmd, split_nmcli
+
+_LOG = log.get_logger("net_bt_panel.notifyd")
 
 _NM_STATE_ACTIVATED = 100
 _NM_STATE_DISCONNECTED = 30
@@ -173,9 +176,9 @@ class NetBtNotifyDaemon:
         }
         if prev is None:
             if paired:
-                notify_event("Bluetooth Paired", f"{name} ({mac})", icon="bluetooth", sync_key=f"bt-pair-{mac}")
+                self._notify("Bluetooth Paired", f"{name} ({mac})", icon="bluetooth", sync_key=f"bt-pair-{mac}")
             if connected:
-                notify_event("Bluetooth Connected", f"{name} ({mac})", icon="bluetooth-active", sync_key=f"bt-conn-{mac}")
+                self._notify("Bluetooth Connected", f"{name} ({mac})", icon="bluetooth-active", sync_key=f"bt-conn-{mac}")
 
     def _on_bluez_ifaces_removed(
         self,
@@ -191,7 +194,7 @@ class NetBtNotifyDaemon:
             return
         prev = self._bt_devices.pop(obj_path, None)
         if prev and prev.get("paired"):
-            notify_event(
+            self._notify(
                 "Bluetooth Unpaired",
                 f"{prev['name']} ({prev['mac']})",
                 icon="bluetooth-disabled",
@@ -211,7 +214,7 @@ class NetBtNotifyDaemon:
         if iface_name == "org.bluez.Adapter1" and "Powered" in changed:
             powered = bool(changed["Powered"])
             if self._bt_powered is not None and powered != self._bt_powered:
-                notify_event(
+                self._notify(
                     "Bluetooth Enabled" if powered else "Bluetooth Disabled",
                     "Bluetooth adapter turned on." if powered else "Bluetooth adapter turned off.",
                     icon="bluetooth-active" if powered else "bluetooth-disabled",
@@ -260,7 +263,7 @@ class NetBtNotifyDaemon:
             val = bool(changed["Connected"])
             if val != rec["connected"]:
                 rec["connected"] = val
-                notify_event(
+                self._notify(
                     "Bluetooth Connected" if val else "Bluetooth Disconnected",
                     f"{name} ({mac})",
                     icon="bluetooth-active" if val else "bluetooth-disabled",
@@ -271,7 +274,7 @@ class NetBtNotifyDaemon:
             val = bool(changed["Paired"])
             if val != rec["paired"]:
                 rec["paired"] = val
-                notify_event(
+                self._notify(
                     "Bluetooth Paired" if val else "Bluetooth Unpaired",
                     f"{name} ({mac})",
                     icon="bluetooth" if val else "bluetooth-disabled",
@@ -282,7 +285,7 @@ class NetBtNotifyDaemon:
             val = bool(changed["Trusted"])
             if val != rec["trusted"]:
                 rec["trusted"] = val
-                notify_event(
+                self._notify(
                     "Bluetooth Trust Updated",
                     f"{name}: {'Trusted' if val else 'Untrusted'}",
                     icon="bluetooth",
@@ -294,7 +297,7 @@ class NetBtNotifyDaemon:
             val = bool(changed["Blocked"])
             if val != rec["blocked"]:
                 rec["blocked"] = val
-                notify_event(
+                self._notify(
                     "Bluetooth Block Updated",
                     f"{name}: {'Blocked' if val else 'Unblocked'}",
                     icon="bluetooth-disabled" if val else "bluetooth",
@@ -315,7 +318,7 @@ class NetBtNotifyDaemon:
         if iface_name == "org.freedesktop.NetworkManager" and "WirelessEnabled" in changed:
             val = bool(changed["WirelessEnabled"])
             if self._nm_wifi_enabled is not None and val != self._nm_wifi_enabled:
-                notify_event(
+                self._notify(
                     "Wi-Fi Enabled" if val else "Wi-Fi Disabled",
                     "Wi-Fi radio turned on." if val else "Wi-Fi radio turned off.",
                     icon="network-wireless" if val else "network-wireless-offline",
@@ -344,7 +347,7 @@ class NetBtNotifyDaemon:
             st = network.get_network_status()
             if dtype == "wifi" and st.hotspot_active:
                 self._nm_dev_activated[obj_path] = (True, st.hotspot_ssid, True)
-                notify_event(
+                self._notify(
                     "Hotspot Started",
                     f"{st.hotspot_ssid} ({st.hotspot_ip or ifname})",
                     icon="network-wireless-hotspot",
@@ -353,7 +356,7 @@ class NetBtNotifyDaemon:
             elif dtype == "wifi":
                 label = st.active_wifi_ssid or ifname
                 self._nm_dev_activated[obj_path] = (True, label, False)
-                notify_event(
+                self._notify(
                     "Wi-Fi Connected",
                     f"{label} ({ifname})",
                     icon="network-wireless-connected",
@@ -362,7 +365,7 @@ class NetBtNotifyDaemon:
             elif dtype == "ethernet":
                 label = st.ethernet_conn or ifname
                 self._nm_dev_activated[obj_path] = (True, label, False)
-                notify_event(
+                self._notify(
                     "Ethernet Connected",
                     f"{label} ({ifname})",
                     icon="network-wired",
@@ -371,35 +374,51 @@ class NetBtNotifyDaemon:
         elif new_state in (_NM_STATE_DISCONNECTED, _NM_STATE_UNAVAILABLE) and prev_active:
             self._nm_dev_activated[obj_path] = (False, "", False)
             if prev_ap:
-                notify_event(
+                self._notify(
                     "Hotspot Stopped",
                     prev_label or ifname,
                     icon="network-wireless-offline",
                     sync_key=f"nm-dev-{ifname}",
                 )
             elif dtype == "wifi":
-                notify_event(
+                self._notify(
                     "Wi-Fi Disconnected",
                     prev_label or ifname,
                     icon="network-wireless-offline",
                     sync_key=f"nm-dev-{ifname}",
                 )
             elif dtype == "ethernet":
-                notify_event(
+                self._notify(
                     "Ethernet Disconnected",
                     prev_label or ifname,
                     icon="network-wired-disconnected",
                     sync_key=f"nm-dev-{ifname}",
                 )
 
+    def _notify(self, title: str, body: str, icon: str, urgency: str = "normal", sync_key: str | None = None) -> None:
+        _LOG.info("event: %s — %s", title, body)
+        cfg = config.load_config(ensure_exists=False)
+        if cfg.general.notifications:
+            notify_event(title, body, icon=icon, urgency=urgency, sync_key=sync_key)
+
     def run(self) -> int:
+        _LOG.info("net-bt-notifyd listening on system D-Bus (%d BT devices, %d NM ifaces)", len(self._bt_devices), len(self._nm_dev_info))
         signal.signal(signal.SIGINT, lambda *_: self.loop.quit())
         signal.signal(signal.SIGTERM, lambda *_: self.loop.quit())
         self.loop.run()
+        _LOG.info("net-bt-notifyd exiting")
         return 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="net-bt-notifyd")
+    parser.add_argument("--debug", action="store_true", help="Enable DEBUG logging to stderr and file")
+    parser.add_argument("--log-level", default=None, help="Override log level (DEBUG, INFO, WARNING, ERROR)")
+    args = parser.parse_args(argv)
+
+    cfg = config.load_config()
+    cli_level = "DEBUG" if args.debug else args.log_level
+    log.configure_logging(cfg.logging, component="net-bt-notifyd", cli_level=cli_level, to_stderr=args.debug)
     daemon = NetBtNotifyDaemon()
     return daemon.run()
 

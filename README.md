@@ -43,8 +43,20 @@ makepkg -si
 net-bt-panel                    # Open Network tab (horizontal two-column layout)
 net-bt-panel --bluetooth        # Open Bluetooth tab
 net-bt-panel --vertical         # Open in revertable single-column vertical layout (510x610)
+net-bt-panel --debug            # Log DEBUG output to ~/.local/state/net-bt-panel/ and stderr
 NET_BT_LAYOUT=vertical net-bt-panel
 ```
+
+## Configuration & Logging
+
+- **User config (`~/.config/net-bt-panel/config.toml`):** Created automatically on first run with commented defaults covering:
+  - `[general]`: `layout`, `default_tab`, `notifications`, `hotspot_ssid`, `hotspot_band`.
+  - `[keyboard]`: **`alt_hint_mode = "hold"`** or **`"toggle"`**, `hint_letters`, `enable_f5_refresh`, `enable_arrow_navigation`.
+  - `[theme]`: `sync_theme_switch`, `font_family`, `font_size`, `transparency`, `border_radius`.
+  - `[colors]`: Optional hex overrides (`primary`, `secondary`, `background`, `surface`, `foreground`, `muted`, `urgent`, `success`, `hint_bg`, `hint_fg`, `focus_ring`) taking priority over `theme-switch`.
+  - `[logging]`: `enabled`, `level`, `file`, `max_bytes`, `backup_count`.
+- **`theme-switch` target:** `theme-switch` writes `~/.config/net-bt-panel/theme.json` (`theme-switch --only net-bt-panel ...`), and `net-bt-panel` reloads changes to both `config.toml` and `theme.json` live via `Gio.FileMonitor`.
+- **Logs:** Rotating logs are written to `~/.local/state/net-bt-panel/net-bt-panel.log` and `net-bt-notifyd.log`.
 
 ## Keyboard Controls
 
@@ -72,8 +84,10 @@ net-bt-panel/
     ├── app.py          # GTK4 window, 50/50 horizontal & vertical layouts, drawers, QR
     ├── audio.py        # PipeWire/PulseAudio Bluetooth profile, sink & volume control
     ├── bluetooth.py    # BlueZ D-Bus + bluetoothctl actions
+    ├── config.py       # User TOML config (~/.config/net-bt-panel/config.toml)
     ├── hints.py        # Foot-style prefix-free Hold-Alt jump badges & viewport scan
     ├── lan.py          # Local interface IPs + nmap/ARP LAN discovery
+    ├── log.py          # Rotating file & stderr logging (~/.local/state/net-bt-panel/)
     ├── network.py      # NetworkManager Wi-Fi, Hotspot, and qrencode QR generation
     ├── notify.py       # SwayNC notify-send helper with synchronous deduplication
     ├── notifyd.py      # Background BlueZ + NetworkManager D-Bus notification daemon
